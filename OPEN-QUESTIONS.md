@@ -30,16 +30,27 @@ the bitmap is already at device resolution and the printer can only scale, clip
 or reject. Which of the three this device does is unknown and would cost paper
 to find out.
 
-Part of this is now measured, and it was not the part expected. Page SIZE
-against `media` is still unknown, but page ORIENTATION is settled: the raster
+This is now measured, and in two parts. ORIENTATION first: the raster
 parser refuses a landscape page outright rather than scaling or clipping it.
 A landscape Letter page renders 6600 pixels wide, every sheet the device lists
 is portrait and at most 5100 wide, and the job aborts with
 `document-format-error` after printing `urp_urf_processor.c:753
 PARSER NotImplemented` on a sheet of its own. Landscape pages are therefore
-turned upright before rasterising, which leaves the size question untouched:
-a page of an unsupported size is still a page of an unsupported size, and
-nobody has yet sent one.
+turned upright before rasterising.
+
+SIZE is the other part, and it is worse because it is silent. A raster whose
+dimensions match a sheet the printer has, but not the one loaded, prints at
+1:1 anchored at the top and loses whatever runs past the bottom of the paper.
+The job reports `completed successfully` with the right impression count.
+Naming the media in the job only decides whether the printer stops to ask for
+the right paper first; answering the panel and letting it proceed produced a
+sheet indistinguishable from the one printed with no media named at all --
+measured, both times, with a ruler against marks a known 200.0mm apart.
+
+Pages are therefore fitted to a sheet before rasterising: the job's own choice
+where it made one, the printer's default otherwise. That closes the question
+for sizes the printer knows. It does not say what happens for a page size the
+printer has never heard of, because fitting means one is no longer sent.
 
 If geometry ever does need normalising, `-dFIXEDMEDIA` alone **clips** — a
 Legal page truncated at 792pt, which looks like a successful print.

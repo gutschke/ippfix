@@ -685,7 +685,10 @@ A raster stream carries no media name, so the printer infers the sheet from the
 pixel dimensions. Landscape pages are turned upright before rasterising,
 because every sheet this device lists is portrait and a landscape page matches
 none of them; raster formats express landscape by turning the image rather than
-the sheet. Nothing is scaled or resampled.
+the sheet. Pages are then fitted to the sheet the job asked for, or to the one
+the printer says is loaded \- a raster the printer accepts but that does not
+match the loaded paper prints at 1:1 and silently loses whatever runs past the
+bottom. Fitting never crops: a page already the right size comes out at 1:1.
 .TP
 .B \-\-no\-advertise
 Do not publish the queues over DNS\-SD. Useful when discovery is handled

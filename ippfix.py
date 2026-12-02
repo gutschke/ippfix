@@ -367,6 +367,7 @@ class Queue:
         # advertised as neither: see discovery_txt().
         self.formats = []              # document-format-supported, verbatim
         self.media = []                # sizes in points, from media-supported
+        self.media_default = None      # the sheet the printer says is loaded
         self.urf = []                  # urf-supported, verbatim, for discovery
         self.colour = None
         self.duplex = None
@@ -413,7 +414,7 @@ class Queue:
                 ['document-format-supported', 'urf-supported',
                  'printer-resolution-supported', 'pdf-k-octets-supported',
                  'color-supported', 'sides-supported',
-                 'media-supported',
+                 'media-supported', 'media-default',
                  'pwg-raster-document-resolution-supported'])
             status, raw = upstream_ipp(self, ipp.serialize(request), timeout)
             if status != 200:
@@ -444,6 +445,12 @@ class Queue:
                       (media_size(m.decode('utf-8', 'replace'))
                        for m in (group.get('media-supported') or []))
                       if size is not None]
+        # The sheet the printer says is loaded. A raster carries no media
+        # name, so this is the only thing that says how big the paper is when
+        # the job does not say.
+        default = (group.get('media-default') or [None])[0]
+        self.media_default = (media_size(default.decode('utf-8', 'replace'))
+                              if default else None)
         for candidate in RASTER_PREFERENCE:
             if candidate in formats:
                 self.raster_format = candidate
@@ -3234,7 +3241,7 @@ def already_marked(impressions, before, after):
     return None
 
 
-def resend_as_raster(cfg, queue, fmt, data, sides):
+def resend_as_raster(cfg, queue, fmt, data, sides, media=None):
     """Send a document again as raster, after the printer discarded it.
 
     The user cannot act on this and should not have to: the page they asked
@@ -3256,7 +3263,7 @@ def resend_as_raster(cfg, queue, fmt, data, sides):
         return None                # already raster: the same bytes, the same answer
     try:
         payload, note = convert(cfg, data, fmt, queue, sides=sides,
-                                force_raster=True)
+                                media=media, force_raster=True)
     except ConversionFailed as exc:
         log.warning('%s: the printer could not read the document and it could '
                     'not be rasterised either (%s)', queue.name, exc)
@@ -3304,7 +3311,7 @@ def resend_as_raster(cfg, queue, fmt, data, sides):
 
 
 def watch_job(cfg, queue, job_id, jobname, fmt, data, note,
-              archived=None, sides=None):
+              archived=None, sides=None, media=None):
     """Follow one job to its end, put right what can be, and report the rest."""
     # Read the page counter before following the job. This happens just after
     # the client was answered, so the printer may in principle have started
@@ -3394,7 +3401,8 @@ def watch_job(cfg, queue, job_id, jobname, fmt, data, note,
                         'not sending it again, because the pages that did '
                         'print would print a second time', queue.name, marked)
         else:
-            recovered = resend_as_raster(cfg, queue, fmt, data, sides)
+            recovered = resend_as_raster(cfg, queue, fmt, data, sides,
+                                         media=media)
 
     # Judge. Only complain about things that are actually wrong: a job that
     # completed having marked pages is the ordinary case and says nothing --
@@ -3544,7 +3552,7 @@ def maybe_watch(cfg, queue, reply, msg, fmt, data, note,
     def run():
         try:
             watch_job(cfg, queue, job_id, jobname, fmt, data, note,
-                      archived, sides=job_sides(msg))
+                      archived, sides=job_sides(msg), media=job_media(msg))
         except Exception as exc:
             log.error('while following job %s: %s', job_id, exc)
         finally:
@@ -3590,7 +3598,7 @@ def unreachable(wfile, queue, msg, opname, exc):
     ipp_error(wfile, msg, 0x0502, b'the printer is not responding')
 
 
-def converter_header(queue, cfg, sides=None, force_raster=False):
+def converter_header(queue, cfg, sides=None, force_raster=False, media=None):
     """Tell the converter what this particular printer will accept.
 
     The converter runs with no network at all, deliberately, so it cannot ask
@@ -3635,6 +3643,12 @@ def converter_header(queue, cfg, sides=None, force_raster=False):
                   f'dpi={queue.raster_dpi}']
         if force_raster:
             fields.append('raster=only')
+            # Only on the raster path. The printer's PDF interpreter does its
+            # own fitting, and a converter that is not making a raster has
+            # nothing to do with a sheet size.
+            sheet = raster_sheet(queue, media)
+            if sheet:
+                fields.append(f'sheet={sheet[0]:g}x{sheet[1]:g}')
     # What the printer declares it accepts is not used here; it was measured not
     # to be what the printer enforces (see Queue.learn), so a job is offered
     # whole and rasterised only if the printer actually refuses it -- so no
@@ -3691,6 +3705,46 @@ def convert_over_socket(path, data, timeout):
 
 class ConversionFailed(Exception):
     """Raised instead of relaying, when the caller asked to fail closed."""
+
+
+def job_media(msg):
+    """The media keyword the client asked for, or None if it named none."""
+    group = msg.group(ipp.JOB_ATTRS)
+    if group is None:
+        return None
+    return group.get_str('media') or None
+
+
+def raster_sheet(queue, media):
+    """The sheet, in points, that a raster for this job has to come out as.
+
+    A raster stream carries no media name. The printer reads the sheet off the
+    pixel dimensions, and what it does when they match no sheet it has, or a
+    sheet other than the one in the tray, was measured rather than assumed:
+
+      * dimensions matching no sheet at all are refused outright, the job
+        aborted with document-format-error -- see upright_pages().
+      * dimensions matching a sheet it has but not the one loaded print at
+        1:1, anchored at the top, and whatever runs past the bottom of the
+        paper is gone. The job reports completed successfully and the right
+        number of impressions. An A4 raster on Letter loses the bottom 18mm
+        and says nothing.
+      * naming the media in the job changes only whether the printer stops to
+        ask first. Once the job proceeds it clips exactly the same way, which
+        was measured by letting it stop, answering the panel, and measuring
+        the sheet that came out.
+
+    So the size cannot be left to whatever the client happened to render, and
+    the raster is fitted to a sheet instead. The job's own choice wins, since
+    a client that asked for A4 and a printer with A4 in the tray should get a
+    full-size page; the printer's default is used when the job names nothing,
+    which is the case that silently lost the bottom of the page.
+
+    Returns (width, height) in points, or None if neither is known -- in which
+    case the raster is made at the document's own size, as it was before.
+    """
+    chosen = media_size(media) if media else None
+    return chosen or queue.media_default
 
 
 def _write_int(body, key, value):
@@ -3803,7 +3857,8 @@ def _failed(cfg, data, why):
     return data, f'relayed ({why})'
 
 
-def convert(cfg, data, fmt, queue=None, sides=None, force_raster=False):
+def convert(cfg, data, fmt, queue=None, sides=None, force_raster=False,
+            media=None):
     """Outline the text of a PDF. Anything else is relayed untouched.
 
     Fails safe: on any doubt the original is forwarded, because a job that
@@ -3853,7 +3908,7 @@ def convert(cfg, data, fmt, queue=None, sides=None, force_raster=False):
 
     started = time.time()
     try:
-        header = (converter_header(queue, cfg, sides=sides,
+        header = (converter_header(queue, cfg, sides=sides, media=media,
                                    force_raster=force_raster)
                   if queue else b'')
         if cfg.converter_socket:
@@ -3940,7 +3995,7 @@ def rasterise_after_refusal(cfg, queue, msg, original, fmt, sides, refusal):
     why = RETRY_AS_RASTER[refusal]
     try:
         data, note = convert(cfg, original, fmt, queue, sides=sides,
-                             force_raster=True)
+                             media=job_media(msg), force_raster=True)
     except ConversionFailed as exc:
         log.warning('%s: the printer refused the document (%s) and it could '
                     'not be rasterised (%s)', queue.name, why, exc)
@@ -4562,6 +4617,7 @@ class Handler(socketserver.BaseRequestHandler):
             try:
                 msg.data, note = convert(cfg, msg.data, fmt, queue,
                                          sides=sides,
+                                         media=job_media(msg),
                                          force_raster=queue.always_raster)
                 if placed:
                     note = f'{placed}; {note}'

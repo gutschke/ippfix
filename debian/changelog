@@ -1,3 +1,27 @@
+ippfix (1.3.2) unstable; urgency=medium
+
+  * Fit each page to a sheet before rasterising, instead of rendering it at
+    whatever size the document happens to be. The sheet is the one the job
+    asked for, or the one the printer says is loaded when the job named none.
+  * This closes a silent one. A raster whose dimensions match a sheet the
+    printer has, but not the one in the tray, prints at 1:1 anchored at the
+    top and loses whatever runs past the bottom of the paper -- an A4 document
+    on Letter loses the bottom 18mm -- while the job reports completed
+    successfully with the right impression count. Nothing in IPP, in the logs
+    or in this proxy's own silent-loss check notices, because every page is
+    accounted for; it is the bottom of each one that is missing.
+  * Naming the media in the job turns out to change only whether the printer
+    stops to ask for the right paper first. Measured by letting it stop,
+    answering the panel, and measuring the sheet that came out against marks a
+    known 200.0mm apart: identical to the sheet printed with no media named.
+  * Fitting scales by the smaller of the two ratios, so nothing is ever
+    cropped, and a page already the right size comes out at 1:1 -- verified by
+    measuring a known distance before and after. It also makes the raster
+    dimensions a property of the printer rather than of whatever the client
+    rendered, which is what went wrong in both 1.3.1 and this.
+
+ -- gutschke <gutschke@users.noreply.github.com>  Wed, 02 Dec 2026 15:14:08 -0800
+
 ippfix (1.3.1) unstable; urgency=medium
 
   * Turn landscape pages upright before rasterising. A raster stream carries

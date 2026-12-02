@@ -378,6 +378,56 @@ with FakePrinter() as printer:
     assert trimmed['pdl'].startswith('application/pdf,'), trimmed['pdl']
 PY2
 
+echo 'raster sheet'
+python3 - <<'PY2' && ok 'a raster is fitted to the job'"'"'s sheet, or the printer'"'"'s own' || bad 'raster sheet'
+import logging, sys
+sys.path.insert(0, '.')
+logging.disable(logging.CRITICAL)
+import ippfix
+
+SPEC = 'office=ipp://printer.example/ipp/print?raster=only'
+a = ippfix.build_parser().parse_args(
+    ['--advertise', '192.0.2.10', '--no-ipv6', SPEC])
+q = ippfix.parse_queue(SPEC)
+cfg = ippfix.Config(a, [q])
+q.learned = True
+q.raster_format = 'image/urf'
+q.raster_device = 'appleraster'
+q.raster_colorspace = 19
+q.raster_dpi = 600
+letter = ippfix.media_size('na_letter_8.5x11in')
+a4 = ippfix.media_size('iso_a4_210x297mm')
+q.media_default = letter
+
+# The job's own choice wins: a client that asked for A4, at a printer with A4
+# in the tray, must get a full-size page rather than one fitted to Letter.
+assert ippfix.raster_sheet(q, 'iso_a4_210x297mm') == a4
+# With nothing asked for, the sheet the printer says is loaded. This is the
+# case that silently lost the bottom 18mm of an A4 page.
+assert ippfix.raster_sheet(q, None) == letter
+# A name that carries no dimensions is not a sheet; fall back rather than
+# guess from a table that would have to be right.
+assert ippfix.raster_sheet(q, 'jis_b4') == letter
+# Nothing known at all leaves the raster at the document's own size, which is
+# what this did before the field existed.
+q.media_default = None
+assert ippfix.raster_sheet(q, None) is None
+q.media_default = letter
+
+# The field reaches the converter only where a raster is actually being made.
+head = ippfix.converter_header(q, cfg, force_raster=True)
+assert b'sheet=612x792' in head, head
+head = ippfix.converter_header(q, cfg, force_raster=True,
+                               media='iso_a4_210x297mm')
+assert b'sheet=595.276x841.89' in head, head
+assert b'sheet=' not in ippfix.converter_header(q, cfg)
+assert b'sheet=' not in ippfix.converter_header(q, cfg,
+                                                media='iso_a4_210x297mm')
+# A printer that takes no raster is told nothing about sheets either.
+q.raster_format = None
+assert b'sheet=' not in ippfix.converter_header(q, cfg, force_raster=True)
+PY2
+
 echo 'upright pages'
 python3 - <<'PY2' && ok 'landscape pages are turned upright for raster, portrait ones left alone' || bad 'upright pages'
 import logging, sys

@@ -400,12 +400,27 @@ so landscape pages are turned upright before rasterising. Nothing is scaled or
 resampled: `/Rotate` only says which way up a page is drawn, and the reader
 turns the paper. Portrait pages, which are nearly all of them, are untouched.
 
-One thing about the raster path is still not measured. A document whose pages
-are not all the same size produces a stream of differently-sized raster pages,
-and where the PDF path would let the printer interpret a disagreement with the
-job's `media`, the raster path leaves it able only to scale, clip or reject.
-Whether this device streams raster or spools it is likewise unknown, which
-decides how a very long job behaves. Neither has bitten yet.
+Size is the same problem one step further on. A raster whose dimensions match
+a sheet the printer has, but not the one in the tray, prints at 1:1 anchored at
+the top, and whatever runs past the bottom of the paper is gone -- the job
+reports `completed successfully` with the right number of impressions, and
+nothing anywhere says a third of an inch of the page never arrived. An A4
+document on Letter loses the bottom 18mm that way. Naming the media in the job
+changes only whether the printer stops to ask for the right paper first; once
+the job proceeds it clips exactly the same. All of that was measured on paper,
+by letting the printer stop, answering the panel, and putting a ruler on what
+came out.
+
+So the size is not left to whatever the client happened to render. Each page is
+fitted to a sheet: the one the job asked for, since a client that asked for A4
+at a printer with A4 loaded should get a full-size page, and otherwise the one
+the printer says is loaded. Fitting scales by the smaller of the two ratios, so
+nothing is ever cropped, and a page already the right size comes out at 1:1.
+This is also what makes the raster dimensions a property of the printer rather
+than of the client, which is what went wrong twice.
+
+What is still unmeasured is whether this device streams raster or spools it,
+which decides how a very long job behaves.
 
 ### A page drawn through a form XObject
 

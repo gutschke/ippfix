@@ -41,6 +41,12 @@ RASTER_COLORSPACE="${RASTER_COLORSPACE:-19}"
 # accepts no raster format we can produce, so there is no fallback for it.
 RASTER_DEVICE="${RASTER_DEVICE:-appleraster}"
 
+# The sheet a raster has to come out as, in PostScript points, as WxH.
+# Empty means "whatever size the document is", which is what this script
+# did before the field existed and what it still does when the proxy
+# cannot tell. See the sheet= case below for why it matters.
+RASTER_SHEET="${RASTER_SHEET:-}"
+
 # Rasterise the input straight away instead of outlining it first. Empty means
 # the normal path: outline, and rasterise only if MAX_PDF_BYTES is set and the
 # result is over it.
@@ -226,6 +232,17 @@ if [ "$(head -c 9 "$infile")" = '%%ippfix ' ]; then
       report=1)     REPORT=1 ;;
       report=*)     echo "defont: ignoring report=${value};" \
                          "only report=1 asks for a page count" >&2 ;;
+      sheet=*)
+        # WxH in points. A raster carries no media name, so the printer reads
+        # the sheet off the pixel dimensions: dimensions matching no sheet it
+        # has are refused outright, and dimensions matching a sheet other than
+        # the one loaded print at 1:1 anchored at the top, losing whatever
+        # runs past the bottom and reporting success. Both were measured. So
+        # the proxy says which sheet it wants and the page is fitted to it.
+        case "$value" in
+          [0-9]*x[0-9]*)  RASTER_SHEET="$value" ;;
+          *) echo "defont: refusing malformed sheet ${value}" >&2 ;;
+        esac ;;
       device=*)     echo "defont: refusing unknown raster device ${value}" >&2 ;;
       # An unrecognised sides value degrades to the default -- no duplex flags
       # at all, which is what an absent field gives and what every job got
@@ -546,8 +563,23 @@ esac
 # can be written without the two drifting apart.
 rasterise() {   # fills "$rasterfile"; non-zero means nothing usable came back
   rasterfile="$(mktemp -t defont-raster-XXXXXX)"
+  # Fit each page to the sheet the proxy asked for, rather than rendering it
+  # at whatever size the document happens to be. -dFIXEDMEDIA pins the raster
+  # to that size and -dPDFFitPage scales the page into it, so a document
+  # authored A4 prints whole on Letter instead of losing the bottom 18mm.
+  # Nothing is cropped: the scale is the smaller of the two ratios, and a page
+  # already the right size comes out at 1:1.
+  local fit=()
+  if [ -n "$RASTER_SHEET" ]; then
+    local px
+    px="$(awk -v s="$RASTER_SHEET" -v d="$RASTER_DPI" 'BEGIN{
+            n = split(s, a, "x");
+            if (n != 2 || a[1] <= 0 || a[2] <= 0) exit 1;
+            printf "%dx%d", int(a[1]/72*d + 0.5), int(a[2]/72*d + 0.5) }')" \
+      && fit=(-dFIXEDMEDIA -g"$px" -dPDFFitPage)
+  fi
   "$GS" -q -dNOPAUSE -dBATCH -dSAFER -K400000 \
-        "${range[@]}" "${duplex[@]}" \
+        "${range[@]}" "${duplex[@]}" "${fit[@]}" \
         -sDEVICE="$RASTER_DEVICE" -r"$RASTER_DPI" \
         -dcupsColorSpace="$RASTER_COLORSPACE" -dcupsBitsPerColor=8 \
         -sOutputFile="$rasterfile" "$infile" >&2 && [ -s "$rasterfile" ]
