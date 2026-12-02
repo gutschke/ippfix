@@ -426,7 +426,11 @@ self-correcting rather than a policy about paper: load A4, tell the printer,
 and `media-default` becomes A4, which is then what jobs are fitted to.
 
 Fitting scales by the smaller of the two ratios, so nothing is ever cropped,
-and a page already the right size comes out at 1:1. This is also what makes the
+and a page already the right size comes out at 1:1. Measured on paper, with a
+ruler, against two rules a known 200.0mm apart on an A4 test page: 200.0mm when
+the page printed at 1:1 and lost its bottom edge, and 188mm once fitted to
+Letter, against the 187.9mm that 279.4/297 predicts. The bottom edge came
+back. This is also what makes the
 raster dimensions a property of the printer rather than of the client, which is
 what went wrong twice.
 

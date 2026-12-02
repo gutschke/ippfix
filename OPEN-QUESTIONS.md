@@ -49,7 +49,10 @@ measured, both times, with a ruler against marks a known 200.0mm apart.
 
 Pages are therefore fitted to the sheet the printer says is loaded, and the
 job's `media` is corrected to match so that it does not stop to ask for paper
-that is not there. That closes the question for sizes the printer knows. It does not say what happens for a page size the
+that is not there. Confirmed on paper afterwards: the same 200.0mm reference
+measured 188mm once fitted, against the 187.9mm predicted by 279.4/297, and
+the bottom edge that had been missing was back. That closes the question for
+sizes the printer knows. It does not say what happens for a page size the
 printer has never heard of, because fitting means one is no longer sent.
 
 If geometry ever does need normalising, `-dFIXEDMEDIA` alone **clips** — a
