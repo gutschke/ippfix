@@ -368,6 +368,7 @@ class Queue:
         self.formats = []              # document-format-supported, verbatim
         self.media = []                # sizes in points, from media-supported
         self.media_default = None      # the sheet the printer says is loaded
+        self.media_default_name = None # and its PWG name, to write back
         self.urf = []                  # urf-supported, verbatim, for discovery
         self.colour = None
         self.duplex = None
@@ -449,7 +450,9 @@ class Queue:
         # name, so this is the only thing that says how big the paper is when
         # the job does not say.
         default = (group.get('media-default') or [None])[0]
-        self.media_default = (media_size(default.decode('utf-8', 'replace'))
+        self.media_default_name = (default.decode('utf-8', 'replace')
+                                   if default else None)
+        self.media_default = (media_size(self.media_default_name)
                               if default else None)
         for candidate in RASTER_PREFERENCE:
             if candidate in formats:
@@ -3707,9 +3710,69 @@ class ConversionFailed(Exception):
     """Raised instead of relaying, when the caller asked to fail closed."""
 
 
+def _media_group(msg):
+    """The group the client put its paper choice in.
+
+    RFC 8011 5.2 puts `media` in the job attributes and that is where every
+    conformant client sends it. This printer honours it in the operation
+    group as well, which means a client that misplaces it still chooses the
+    paper -- and a correction that looked only in the right group would leave
+    that job asking for paper the tray has not got, which is how the whole
+    page gets lost. Measured, by a test rig of this project's own that made
+    exactly that mistake and printed a stopped job to prove it.
+
+    Returns the group holding a choice, else the job attributes, else None.
+    """
+    for tag in (ipp.JOB_ATTRS, ipp.OPERATION_ATTRS):
+        group = msg.group(tag)
+        if group is not None and (group.index_of(b'media') >= 0
+                                  or group.index_of(b'media-col') >= 0):
+            return group
+    return msg.group(ipp.JOB_ATTRS)
+
+
+def align_job_media(queue, msg):
+    """Make the job ask for the paper its raster was actually fitted to.
+
+    Fitting alone is not enough. A raster fitted to Letter, sent in a job that
+    still says `media=iso_a4_210x297mm`, makes the printer stop and ask for A4
+    that is not there -- and the document it is holding would print correctly
+    on the Letter already loaded. The request has to be corrected to match the
+    paper, or the correction achieves nothing but a prompt.
+
+    Only on the raster path, and only when the two disagree. The PDF path is
+    left alone: there the printer does its own fitting and the job's request
+    is a request it can act on.
+
+    `media-col` is dropped rather than rewritten. It can carry a size of its
+    own, and leaving one behind that disagrees with `media` would put the job
+    back where it started; it also carries tray, type and source choices,
+    which is why this is not done anywhere else.
+
+    Returns a note for the log, or None if nothing needed changing.
+    """
+    sheet, name = queue.media_default, queue.media_default_name
+    if not sheet or not name:
+        return None
+    group = _media_group(msg)
+    if group is None:
+        return None
+    asked = group.get_str('media') or None
+    col = group.index_of('media-col') >= 0
+    if not asked and not col:
+        return None                 # nothing was asked for; nothing to correct
+    if asked and not col and media_size(asked) == sheet:
+        return None                 # already the paper that is loaded
+    group.replace('media', ipp.TAG_KEYWORD, [name.encode()])
+    if col:
+        group.remove('media-col')
+    return (f'asked for {name} rather than '
+            f'{asked or "the media-col the client sent"}')
+
+
 def job_media(msg):
     """The media keyword the client asked for, or None if it named none."""
-    group = msg.group(ipp.JOB_ATTRS)
+    group = _media_group(msg)
     if group is None:
         return None
     return group.get_str('media') or None
@@ -3735,16 +3798,27 @@ def raster_sheet(queue, media):
         the sheet that came out.
 
     So the size cannot be left to whatever the client happened to render, and
-    the raster is fitted to a sheet instead. The job's own choice wins, since
-    a client that asked for A4 and a printer with A4 in the tray should get a
-    full-size page; the printer's default is used when the job names nothing,
-    which is the case that silently lost the bottom of the page.
+    the raster is fitted to a sheet instead -- the one the printer says is
+    loaded, in preference to the one the job asked for.
+
+    That order is deliberate and it is the opposite of what politeness would
+    suggest. Honouring a request for paper the printer does not have does not
+    produce that paper: it produces a raster the printer stops to ask about,
+    and answering the panel prints it at 1:1 and loses the bottom of every
+    page. Fitting to what is actually in the tray prints the whole document
+    instead, and asks nobody anything. Where the tray does hold what the job
+    asked for the two agree and nothing is given up, so the only case this
+    decides is the one where the alternative is losing content.
+
+    It is self-correcting rather than a policy about paper: load A4, tell the
+    printer, and `media-default` becomes A4, which is then what jobs are
+    fitted to. The job's own choice is still used when the printer has not
+    said what it holds.
 
     Returns (width, height) in points, or None if neither is known -- in which
     case the raster is made at the document's own size, as it was before.
     """
-    chosen = media_size(media) if media else None
-    return chosen or queue.media_default
+    return queue.media_default or (media_size(media) if media else None)
 
 
 def _write_int(body, key, value):
@@ -4619,6 +4693,13 @@ class Handler(socketserver.BaseRequestHandler):
                                          sides=sides,
                                          media=job_media(msg),
                                          force_raster=queue.always_raster)
+                # The raster was fitted to the paper that is loaded, so the
+                # job has to ask for that paper. Done after conversion, since
+                # what the converter was told is what has to be made true.
+                realigned = (align_job_media(queue, msg)
+                             if queue.always_raster else None)
+                if realigned:
+                    note = f'{note}; {realigned}'
                 if placed:
                     note = f'{placed}; {note}'
                 # Conversion may legitimately change the format: a document

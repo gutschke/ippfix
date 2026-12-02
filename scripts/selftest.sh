@@ -379,7 +379,7 @@ with FakePrinter() as printer:
 PY2
 
 echo 'raster sheet'
-python3 - <<'PY2' && ok 'a raster is fitted to the job'"'"'s sheet, or the printer'"'"'s own' || bad 'raster sheet'
+python3 - <<'PY2' && ok 'a raster is fitted to the paper that is loaded, and the job asks for it' || bad 'raster sheet'
 import logging, sys
 sys.path.insert(0, '.')
 logging.disable(logging.CRITICAL)
@@ -399,27 +399,87 @@ letter = ippfix.media_size('na_letter_8.5x11in')
 a4 = ippfix.media_size('iso_a4_210x297mm')
 q.media_default = letter
 
-# The job's own choice wins: a client that asked for A4, at a printer with A4
-# in the tray, must get a full-size page rather than one fitted to Letter.
-assert ippfix.raster_sheet(q, 'iso_a4_210x297mm') == a4
-# With nothing asked for, the sheet the printer says is loaded. This is the
-# case that silently lost the bottom 18mm of an A4 page.
+# The paper that is loaded wins over the paper the job asked for. Honouring
+# a request for A4 the printer does not have does not produce A4: it produces
+# a raster the printer stops to ask about, which then prints at 1:1 and loses
+# the bottom of every page.
+assert ippfix.raster_sheet(q, 'iso_a4_210x297mm') == letter
 assert ippfix.raster_sheet(q, None) == letter
-# A name that carries no dimensions is not a sheet; fall back rather than
-# guess from a table that would have to be right.
-assert ippfix.raster_sheet(q, 'jis_b4') == letter
-# Nothing known at all leaves the raster at the document's own size, which is
-# what this did before the field existed.
+# Load A4 and tell the printer, and that is what jobs are fitted to: this is
+# self-correcting rather than a policy about paper.
+q.media_default = a4
+assert ippfix.raster_sheet(q, 'na_letter_8.5x11in') == a4
 q.media_default = None
+# Only where the printer has not said does the job's own choice decide.
+assert ippfix.raster_sheet(q, 'iso_a4_210x297mm') == a4
+# A name carrying no dimensions is not a sheet; nothing is guessed from a
+# table that would have to be right.
+assert ippfix.raster_sheet(q, 'jis_b4') is None
 assert ippfix.raster_sheet(q, None) is None
 q.media_default = letter
+
+# Fitting alone is not enough: a raster fitted to Letter, in a job still
+# asking for A4, makes the printer stop and ask for paper that is not there.
+import ippcodec as ipp
+q.media_default_name = 'na_letter_8.5x11in'
+
+
+def job(media=None, col=False):
+    m = ipp.new_request(0x0002, 1, 'ipp://x/ipp/print')
+    g = ipp.Group(ipp.JOB_ATTRS)
+    g.items = []
+    if media:
+        g.items.append((ipp.TAG_KEYWORD, b'media', media.encode()))
+    if col:
+        g.items.append((ipp.TAG_KEYWORD, b'media-col', b'x'))
+    m.groups.append(g)
+    return m
+
+
+m = job('iso_a4_210x297mm')
+assert ippfix.align_job_media(q, m)
+assert m.group(ipp.JOB_ATTRS).get_str('media') == 'na_letter_8.5x11in'
+# A job already asking for the loaded paper is left exactly as it arrived.
+m = job('na_letter_8.5x11in')
+assert ippfix.align_job_media(q, m) is None
+# So is one that asked for nothing: the printer applies its own default.
+m = job()
+assert ippfix.align_job_media(q, m) is None
+assert m.group(ipp.JOB_ATTRS).get_str('media') is None
+# media-col can carry a size of its own, so it goes rather than being left to
+# disagree with the media that was just written.
+for m in (job(col=True), job('iso_a4_210x297mm', col=True)):
+    assert ippfix.align_job_media(q, m)
+    g = m.group(ipp.JOB_ATTRS)
+    assert g.get_str('media') == 'na_letter_8.5x11in'
+    assert g.index_of(b'media-col') < 0
+# A printer that has not said what it holds has no name to write back, so
+# nothing is changed.
+q.media_default_name = None
+assert ippfix.align_job_media(q, job('iso_a4_210x297mm')) is None
+q.media_default_name = 'na_letter_8.5x11in'
+
+# This printer honours media in the operation group too, so a client that
+# misplaced it has still chosen paper and still has to be corrected there.
+m = ipp.new_request(0x0002, 1, 'ipp://x/ipp/print')
+m.groups[0].items.append((ipp.TAG_KEYWORD, b'media', b'iso_a4_210x297mm'))
+assert ippfix.job_media(m) == 'iso_a4_210x297mm'
+assert ippfix.align_job_media(q, m)
+assert m.groups[0].get_str('media') == 'na_letter_8.5x11in'
 
 # The field reaches the converter only where a raster is actually being made.
 head = ippfix.converter_header(q, cfg, force_raster=True)
 assert b'sheet=612x792' in head, head
+# Still the loaded sheet, even though the job asked for another one.
+head = ippfix.converter_header(q, cfg, force_raster=True,
+                               media='iso_a4_210x297mm')
+assert b'sheet=612x792' in head, head
+# And the job's own choice where the printer has not said what it holds.
+q.media_default = None
 head = ippfix.converter_header(q, cfg, force_raster=True,
                                media='iso_a4_210x297mm')
 assert b'sheet=595.276x841.89' in head, head
+q.media_default = letter
 assert b'sheet=' not in ippfix.converter_header(q, cfg)
 assert b'sheet=' not in ippfix.converter_header(q, cfg,
                                                 media='iso_a4_210x297mm')

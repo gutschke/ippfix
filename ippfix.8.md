@@ -493,6 +493,12 @@ the printer says is loaded -- a raster the printer accepts but that does not
 match the loaded paper prints at 1:1 and silently loses whatever runs past the
 bottom. Fitting never crops: a page already the right size comes out at 1:1.
 
+The sheet that is loaded is preferred to the one the job asked for, and the
+job's media is corrected to match: honouring a request for paper the printer
+has not got produces a prompt, and answering it loses the bottom of every page.
+Load other paper and tell the printer, and that becomes what jobs are fitted to.
+
+
 * `--no-advertise`:
   Do not publish the queues over DNS-SD. Useful when discovery is handled
   elsewhere. This also suppresses the AirPrint subtype described below.

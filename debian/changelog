@@ -1,3 +1,30 @@
+ippfix (1.3.3) unstable; urgency=medium
+
+  * Prefer the paper that is loaded to the paper the job asked for, when
+    rasterising, and correct the job's media to match.
+  * 1.3.2 fitted each page to a sheet but took the job's request first where
+    it made one. That left the common case still broken: most clients do name
+    their media, so a document authored A4 still produced an A4 raster, the
+    printer still stopped to ask for A4 that was not in the tray, and pressing
+    continue still printed at 1:1 and lost the bottom 18mm.
+  * Honouring such a request does not produce the paper. Fitting to what is
+    actually loaded prints the whole document and asks nobody anything. Where
+    the tray holds what was asked for the two agree and nothing is given up,
+    so the only case this decides is the one where the alternative is losing
+    content. It is self-correcting: load A4, tell the printer, and
+    media-default becomes A4, which is then what jobs are fitted to.
+  * media-col is dropped rather than rewritten where it was sent, because it
+    can carry a size of its own and one left behind would disagree with the
+    media just written.
+  * The correction also looks in the operation group. RFC 8011 5.2 puts media
+    in the job attributes and conformant clients send it there, but this
+    printer honours it in the operation group as well -- so a client that
+    misplaces it still chooses the paper, and a correction that looked only
+    in the right group would leave the job asking for paper the tray has not
+    got. Found by a test rig here making exactly that mistake.
+
+ -- gutschke <gutschke@users.noreply.github.com>  Wed, 02 Dec 2026 15:21:19 -0800
+
 ippfix (1.3.2) unstable; urgency=medium
 
   * Fit each page to a sheet before rasterising, instead of rendering it at

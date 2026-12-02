@@ -47,9 +47,9 @@ the right paper first; answering the panel and letting it proceed produced a
 sheet indistinguishable from the one printed with no media named at all --
 measured, both times, with a ruler against marks a known 200.0mm apart.
 
-Pages are therefore fitted to a sheet before rasterising: the job's own choice
-where it made one, the printer's default otherwise. That closes the question
-for sizes the printer knows. It does not say what happens for a page size the
+Pages are therefore fitted to the sheet the printer says is loaded, and the
+job's `media` is corrected to match so that it does not stop to ask for paper
+that is not there. That closes the question for sizes the printer knows. It does not say what happens for a page size the
 printer has never heard of, because fitting means one is no longer sent.
 
 If geometry ever does need normalising, `-dFIXEDMEDIA` alone **clips** — a

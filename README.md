@@ -412,12 +412,27 @@ by letting the printer stop, answering the panel, and putting a ruler on what
 came out.
 
 So the size is not left to whatever the client happened to render. Each page is
-fitted to a sheet: the one the job asked for, since a client that asked for A4
-at a printer with A4 loaded should get a full-size page, and otherwise the one
-the printer says is loaded. Fitting scales by the smaller of the two ratios, so
-nothing is ever cropped, and a page already the right size comes out at 1:1.
-This is also what makes the raster dimensions a property of the printer rather
-than of the client, which is what went wrong twice.
+fitted to the sheet the printer says is loaded, in preference to the one the
+job asked for, and the job's `media` is corrected to match so that the printer
+does not stop to ask for paper it does not have.
+
+Preferring the tray over the request is deliberate, and it is the opposite of
+what politeness suggests. Honouring a request for paper the printer has not got
+does not produce that paper; it produces a prompt, and answering the prompt
+prints at 1:1 and loses the bottom of every page. Where the tray does hold what
+was asked for, the two agree and nothing is given up -- so the only case this
+decides is the one where the alternative is losing content. It is
+self-correcting rather than a policy about paper: load A4, tell the printer,
+and `media-default` becomes A4, which is then what jobs are fitted to.
+
+Fitting scales by the smaller of the two ratios, so nothing is ever cropped,
+and a page already the right size comes out at 1:1. This is also what makes the
+raster dimensions a property of the printer rather than of the client, which is
+what went wrong twice.
+
+What it does not fix, because it is not this proxy's to fix, is the printer's
+own unprintable margin: content within about 4mm of the paper edge does not
+mark, exactly as it does not for a document sent at its native size.
 
 What is still unmeasured is whether this device streams raster or spools it,
 which decides how a very long job behaves.
