@@ -30,6 +30,17 @@ the bitmap is already at device resolution and the printer can only scale, clip
 or reject. Which of the three this device does is unknown and would cost paper
 to find out.
 
+Part of this is now measured, and it was not the part expected. Page SIZE
+against `media` is still unknown, but page ORIENTATION is settled: the raster
+parser refuses a landscape page outright rather than scaling or clipping it.
+A landscape Letter page renders 6600 pixels wide, every sheet the device lists
+is portrait and at most 5100 wide, and the job aborts with
+`document-format-error` after printing `urp_urf_processor.c:753
+PARSER NotImplemented` on a sheet of its own. Landscape pages are therefore
+turned upright before rasterising, which leaves the size question untouched:
+a page of an unsupported size is still a page of an unsupported size, and
+nobody has yet sent one.
+
 If geometry ever does need normalising, `-dFIXEDMEDIA` alone **clips** — a
 Legal page truncated at 792pt, which looks like a successful print.
 `-dPDFFitPage` is required with it.

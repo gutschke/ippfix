@@ -1,3 +1,28 @@
+ippfix (1.3.1) unstable; urgency=medium
+
+  * Turn landscape pages upright before rasterising. A raster stream carries
+    no media name, so the printer works out the sheet from the pixel
+    dimensions; every sheet this device lists is portrait and at most 8.5in
+    wide, which is 5100 pixels at 600dpi, and a landscape Letter page renders
+    6600 wide and matches nothing.
+  * What that looked like: the job aborted with document-format-error, nothing
+    reached paper, and the printer spent a sheet on "URP Error: Subsystem:
+    PARSER Error: NotImplemented File Name: urp_urf_processor.c Line Number:
+    753" -- which names neither the page nor the reason. The same document
+    printed from a second client, whose own rendering happened to be portrait,
+    and the two differed by sixteen bytes of input, so the document was never
+    the variable.
+  * Raster formats express landscape by turning the image rather than the
+    sheet, so /Rotate is the whole repair: nothing is scaled, cropped or
+    resampled, the same operators paint the same marks, and the reader turns
+    the paper. Portrait pages, which are nearly all of them, are untouched,
+    and the turn happens only where a raster is actually being made.
+  * This was the first half of a risk recorded as unmeasured when ?raster=only
+    was added. The other half, how a page of an unsupported SIZE fares against
+    a job-level media, is still unmeasured and still written down as such.
+
+ -- gutschke <gutschke@users.noreply.github.com>  Wed, 02 Dec 2026 14:54:56 -0800
+
 ippfix (1.3.0) unstable; urgency=medium
 
   * New queue option ?raster=only, which rasterises every job instead of

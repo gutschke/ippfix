@@ -3693,6 +3693,102 @@ class ConversionFailed(Exception):
     """Raised instead of relaying, when the caller asked to fail closed."""
 
 
+def _write_int(body, key, value):
+    """Set one integer in a dictionary body, adding the key if it is absent."""
+    written = b'/' + key + b' ' + str(value).encode()
+    m = re.search(rb'/' + key + rb'(?![A-Za-z0-9])\s*-?\d+', body)
+    if m:
+        return body[:m.start()] + written + body[m.end():]
+    at = body.find(b'<<')
+    if at < 0:
+        raise NotPlaced(f'no dictionary to write /{key.decode()} into')
+    return body[:at + 2] + b' ' + written + body[at + 2:]
+
+
+def upright_pages(data):
+    """Turn landscape pages upright, so a raster fits the paper the long way.
+
+    A raster stream carries no media name. The printer infers the sheet from
+    the pixel dimensions, so those have to match a sheet it has -- and every
+    sheet this device lists is portrait, the widest 8.5in, which is 5100 pixels
+    at 600dpi. A landscape Letter page renders 6600 wide, matches nothing, and
+    is refused by the raster parser rather than by anything that reports a
+    useful error: measured once as
+
+        URP Error: Subsystem: PARSER Error: NotImplemented
+        File Name: urp_urf_processor.c Line Number: 753
+
+    printed on a sheet of its own, the job aborted with
+    document-format-error and nothing else to say why.
+
+    Raster formats express landscape by turning the image, not by turning the
+    sheet, so the fix is /Rotate: the renderer then lays the content across a
+    portrait raster and the reader turns the paper. Nothing is scaled, cropped
+    or resampled -- /Rotate only says which way up the page is drawn, and the
+    same operators paint the same marks.
+
+    This is deliberately not the same thing as place_pages: that repairs a
+    producer that put a page in the wrong place, and it can decline. This only
+    ever changes which way up a page is drawn, and only when the alternative
+    is a page the printer cannot read at all.
+
+    Returns (document, note). The original and None if nothing needed turning,
+    or if anything about the document could not be followed -- the raster will
+    then be refused as before, which is the outcome without this function and
+    is preferable to guessing at a page tree.
+    """
+    payload = normalise_pdf(data)
+    if payload is None:
+        return data, None
+    try:
+        index = _object_index(payload)
+        replacements = {}
+        for num, body, inherited in _pages(payload, index):
+            media = _box(_numbers(inherited.get(b'MediaBox') or b''))
+            if media is None:
+                # No usable box means no way to tell which way up this is.
+                return data, None
+            raw = (inherited.get(b'Rotate') or b'0').strip()
+            if not re.fullmatch(rb'-?\d+', raw):
+                return data, None
+            rotate = int(raw)
+            if rotate % 90:
+                # A page turned by something that is not a right angle is not
+                # a case this has been measured against.
+                return data, None
+            width, height = media[2] - media[0], media[3] - media[1]
+            if rotate % 180:
+                width, height = height, width
+            if width <= height:
+                continue
+            replacements[num] = _write_int(body, b'Rotate',
+                                           (rotate + 90) % 360)
+        if not replacements:
+            return data, None
+        out = _incremental_update(payload, replacements)
+        # The turned document has to be as readable as the one that arrived,
+        # and hold the same pages. A rewrite that loses a page would print
+        # something quietly wrong, which is worse than printing nothing.
+        after = _pages(out, _object_index(out))
+        if len(after) != len(_pages(payload, index)):
+            return data, None
+        for _, _, inherited in after:
+            media = _box(_numbers(inherited.get(b'MediaBox') or b''))
+            raw = (inherited.get(b'Rotate') or b'0').strip()
+            if media is None or not re.fullmatch(rb'-?\d+', raw):
+                return data, None
+            width, height = media[2] - media[0], media[3] - media[1]
+            if int(raw) % 180:
+                width, height = height, width
+            if width > height:
+                return data, None
+        n = len(replacements)
+        return out, (f'turned {n} landscape page{"" if n == 1 else "s"} '
+                     f'upright for raster')
+    except NotPlaced:
+        return data, None
+
+
 def _failed(cfg, data, why):
     """Decide what a conversion failure means.
 
@@ -3723,6 +3819,17 @@ def convert(cfg, data, fmt, queue=None, sides=None, force_raster=False):
     payload = normalise_pdf(data)
     if payload is None:
         return data, f'relayed ({fmt or "not PDF"})'
+
+    # Only on the raster path, and before anything else looks at the bytes.
+    # A landscape page is perfectly good PDF and the printer's PDF interpreter
+    # lays it out correctly; it is the raster parser that cannot take one, so
+    # turning pages upright where no raster is being made would change a
+    # document for no reason.
+    turned = None
+    if force_raster:
+        data, turned = upright_pages(data)
+        if turned:
+            payload = normalise_pdf(data) or payload
 
     # Skipping conversion is an optimisation, and it is off by default.
     #
@@ -3787,8 +3894,11 @@ def convert(cfg, data, fmt, queue=None, sides=None, force_raster=False):
         log.warning('font programs survived conversion')
         return _failed(cfg, data, 'fonts survived')
     what = 'rasterised' if force_raster else 'outlined'
-    return out, (f'{what} {len(data)} -> {len(out)} bytes in '
-                 f'{time.time() - started:.1f}s (font cost {cost})')
+    note = (f'{what} {len(data)} -> {len(out)} bytes in '
+            f'{time.time() - started:.1f}s (font cost {cost})')
+    # Say so when a page was turned. A raster the printer accepts and one it
+    # refuses differ by nothing an operator can see in the log otherwise.
+    return out, (f'{turned}; {note}' if turned else note)
 
 
 def refused_document(status, raw):

@@ -484,6 +484,12 @@ times that of outlined output. The raster is contone at the device's own
 resolution, so the printer still performs its own halftoning and edge
 processing; only geometry precision is given up.
 
+A raster stream carries no media name, so the printer infers the sheet from the
+pixel dimensions. Landscape pages are turned upright before rasterising,
+because every sheet this device lists is portrait and a landscape page matches
+none of them; raster formats express landscape by turning the image rather than
+the sheet. Nothing is scaled or resampled.
+
 * `--no-advertise`:
   Do not publish the queues over DNS-SD. Useful when discovery is handled
   elsewhere. This also suppresses the AirPrint subtype described below.

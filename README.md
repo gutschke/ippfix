@@ -383,13 +383,29 @@ rather than anything the reader sees. Conversion time moves with the content:
 rasterising is cheaper than outlining dense body copy and dearer than
 outlining a page that was mostly images.
 
-Two things about the raster path are not measured, and are worth knowing
-before turning this on for a queue that matters. A document whose pages are
-not all the same size produces a stream of differently-sized raster pages, and
-where the PDF path would let the printer interpret a disagreement with the
+A raster stream carries no media name, so the printer works out the sheet from
+the pixel dimensions. Every sheet this device lists is portrait, the widest
+8.5in, which is 5100 pixels at 600dpi -- and a landscape Letter page renders
+6600 wide, matches nothing, and is refused:
+
+```
+URP Error: Subsystem: PARSER Error: NotImplemented
+File Name: urp_urf_processor.c Line Number: 753
+```
+
+printed on a sheet of its own, with the job aborted as
+`document-format-error` and nothing in it to say which page was the problem.
+Raster formats express landscape by turning the image rather than the sheet,
+so landscape pages are turned upright before rasterising. Nothing is scaled or
+resampled: `/Rotate` only says which way up a page is drawn, and the reader
+turns the paper. Portrait pages, which are nearly all of them, are untouched.
+
+One thing about the raster path is still not measured. A document whose pages
+are not all the same size produces a stream of differently-sized raster pages,
+and where the PDF path would let the printer interpret a disagreement with the
 job's `media`, the raster path leaves it able only to scale, clip or reject.
-And whether this device streams raster or spools it is unknown, which decides
-how a very long job behaves. Neither has bitten yet; neither has been tried.
+Whether this device streams raster or spools it is likewise unknown, which
+decides how a very long job behaves. Neither has bitten yet.
 
 ### A page drawn through a form XObject
 

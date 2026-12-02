@@ -378,6 +378,81 @@ with FakePrinter() as printer:
     assert trimmed['pdl'].startswith('application/pdf,'), trimmed['pdl']
 PY2
 
+echo 'upright pages'
+python3 - <<'PY2' && ok 'landscape pages are turned upright for raster, portrait ones left alone' || bad 'upright pages'
+import logging, sys
+sys.path.insert(0, '.')
+logging.disable(logging.CRITICAL)
+import ippfix
+
+
+def pdf(mediabox, rotate=None):
+    """The smallest document with one page of a given shape."""
+    rot = f'/Rotate {rotate}' if rotate is not None else ''
+    objs = ['<</Type/Catalog/Pages 2 0 R>>',
+            '<</Type/Pages/Kids[3 0 R]/Count 1>>',
+            f'<</Type/Page/Parent 2 0 R/MediaBox[{mediabox}]{rot}'
+            '/Contents 4 0 R>>',
+            '<</Length 10>>stream\n0 0 m S\nendstream']
+    out, offsets = b'%PDF-1.4\n', []
+    for n, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f'{n} 0 obj'.encode() + body.encode() + b'endobj\n'
+    start = len(out)
+    out += f'xref\n0 {len(objs)+1}\n0000000000 65535 f \n'.encode()
+    for off in offsets:
+        out += f'{off:010d} 00000 n \n'.encode()
+    out += (f'trailer<</Size {len(objs)+1}/Root 1 0 R>>\n'
+            f'startxref\n{start}\n%%EOF\n').encode()
+    return out
+
+
+def shape(data):
+    """(width, height) as a renderer would lay the single page out."""
+    index = ippfix._object_index(data)
+    (_, _, inherited), = ippfix._pages(data, index)
+    box = ippfix._box(ippfix._numbers(inherited[b'MediaBox']))
+    turn = int((inherited.get(b'Rotate') or b'0').strip())
+    w, h = box[2] - box[0], box[3] - box[1]
+    return (h, w) if turn % 180 else (w, h)
+
+
+# Landscape Letter is what the printer's raster parser refused: 6600 pixels
+# wide at 600dpi, matching no sheet it has.
+landscape = pdf('0 0 792 612')
+assert shape(landscape) == (792, 612)
+out, note = ippfix.upright_pages(landscape)
+assert note and 'upright' in note, note
+assert shape(out) == (612, 792), shape(out)
+
+# Turning is the whole change: the page keeps its box and its content, and
+# only says which way up it is drawn.
+assert b'/MediaBox[0 0 792 612]' in out or b'/MediaBox [ 0 0 792 612 ]' in out
+assert b'0 0 m S' in out
+
+# Running twice must not turn an already-upright page a second time.
+again, note2 = ippfix.upright_pages(out)
+assert note2 is None, note2
+
+# A portrait page is not touched at all, so the common job is unchanged.
+portrait = pdf('0 0 612 792')
+same, note3 = ippfix.upright_pages(portrait)
+assert note3 is None and same is portrait
+
+# /Rotate already present is added to, not overwritten: a portrait box turned
+# 90 renders landscape and needs turning back.
+turned = pdf('0 0 612 792', rotate=90)
+assert shape(turned) == (792, 612)
+out4, note4 = ippfix.upright_pages(turned)
+assert note4 and shape(out4) == (612, 792), (note4, shape(out4))
+
+# Anything that is not a PDF, or that cannot be followed, is handed back
+# untouched rather than guessed at.
+for junk in (b'', b'not a pdf at all', b'%PDF-1.4\nnothing else\n'):
+    back, n = ippfix.upright_pages(junk)
+    assert back is junk and n is None
+PY2
+
 echo 'always raster'
 python3 - <<'PY2' && ok 'raster=only asks the converter for raster, and nothing else does' || bad 'raster queue option'
 import logging, sys
