@@ -355,6 +355,11 @@ class Queue:
         # the upstream exchange. Conversion happens outside the lock so one
         # expensive document cannot stall every other queue.
         self.lock = threading.Lock()
+        # The `sides` a Create-Job asked for, kept until the Send-Document
+        # that carries its pages turns up. See remember_sides() for why this
+        # is the one thing about a job worth remembering.
+        self.sides_lock = threading.Lock()
+        self.sides_by_job = {}
         self.raster_format = None      # learned from the printer, see below
         self.raster_device = None
         self.raster_colorspace = None
@@ -378,6 +383,47 @@ class Queue:
         self._warned_formats = False
         if not self.host:
             raise ValueError(f'{name}: no host in {uri!r}')
+
+    # How many jobs' sides to keep. The affected printers report
+    # multiple-document-jobs-supported=false and are driven one job at a time,
+    # so one would almost always do; a handful costs nothing and survives a
+    # client that creates several jobs before sending any of their documents.
+    SIDES_REMEMBERED = 8
+
+    def remember_sides(self, job_id, sides):
+        """Note what job `job_id` asked for, between its two requests.
+
+        This proxy holds no per-job state, deliberately, and this is the
+        single exception. The reason is that a raster stream carries its own
+        duplex field and that field overrides the IPP `sides` attribute beside
+        it -- measured on paper -- so a raster has to be made duplex at the
+        moment it is made, and the request that says so is not the request
+        that carries the document. A client using Create-Job names its sides
+        there; the Send-Document that follows carries the pages and repeats
+        nothing. Without this, every such job rasterises one-sided whatever it
+        asked for, and reports success.
+
+        Nothing is invented and nothing is substituted: the client's own word
+        is kept verbatim and handed back only to the job that asked for it.
+        """
+        with self.sides_lock:
+            self.sides_by_job[job_id] = sides
+            # Oldest first, since a dict keeps insertion order. A job whose
+            # document never arrives is forgotten by being pushed out rather
+            # than by any timer, so nothing here has to be swept.
+            while len(self.sides_by_job) > self.SIDES_REMEMBERED:
+                del self.sides_by_job[next(iter(self.sides_by_job))]
+
+    def recall_sides(self, job_id):
+        """What job `job_id` asked for on its Create-Job, if anything.
+
+        The entry is left in place rather than taken out. A job may be sent as
+        several documents in principle, and a second one arriving to find the
+        answer already consumed would come out one-sided -- the very fault
+        this exists to fix. The bound above is what limits the table instead.
+        """
+        with self.sides_lock:
+            return self.sides_by_job.get(job_id)
 
     def learn(self, timeout=20, retry_after=60):
         """Ask the printer what it can actually take, once.
@@ -3555,7 +3601,13 @@ def maybe_watch(cfg, queue, reply, msg, fmt, data, note,
     def run():
         try:
             watch_job(cfg, queue, job_id, jobname, fmt, data, note,
-                      archived, sides=job_sides(msg), media=job_media(msg))
+                      archived,
+                      # Same fallback as the job path: a Send-Document's own
+                      # request names no sides, and a resend after silent loss
+                      # that forgot them would come back one-sided.
+                      sides=(job_sides(msg)
+                             or recall_job_sides(queue, msg, quiet=True)),
+                      media=job_media(msg))
         except Exception as exc:
             log.error('while following job %s: %s', job_id, exc)
         finally:
@@ -4099,6 +4151,78 @@ def job_sides(msg):
     """
     group = msg.group(ipp.JOB_ATTRS)
     return group.get_str('sides') if group else None
+
+
+def job_id_of(msg):
+    """The job a request names, from `job-id` or else from `job-uri`.
+
+    Both spellings are conformant and clients differ, so neither is assumed.
+    Read before the request is rewritten for the upstream, since rewriting is
+    what changes the host in a job-uri.
+    """
+    group = msg.operation()
+    if group is None:
+        return None
+    job_id = group.get_int('job-id')
+    if job_id is not None:
+        return job_id
+    uri = group.get_str('job-uri')
+    if not uri:
+        return None
+    tail = uri.rstrip('/').rsplit('/', 1)[-1]
+    # Leading zeros are usual: this printer answers with .../0555.
+    return int(tail) if tail.isdigit() else None
+
+
+def remember_job_sides(queue, msg, raw):
+    """Keep a Create-Job's `sides` for the Send-Document that follows it.
+
+    Called with the printer's own answer, because the job-id the client will
+    quote is the one the printer assigned -- this proxy does not mint them.
+    A Create-Job that named no sides records nothing, so an absent value stays
+    absent rather than becoming a remembered default.
+    """
+    group = msg.group(ipp.JOB_ATTRS)
+    sides = group.get_str('sides') if group else None
+    if not sides:
+        return
+    try:
+        job_id = job_id_of_reply(ipp.parse(raw))
+    except Exception as exc:
+        log.warning('%s: could not read the job-id out of the Create-Job '
+                    'answer (%s); %s will not reach the converter, so this '
+                    'job may print one-sided', queue.name, exc, sides[:40])
+        return
+    if job_id is None:
+        return
+    queue.remember_sides(job_id, sides)
+
+
+def job_id_of_reply(reply):
+    """The job-id a printer's answer reports, if it reports one."""
+    group = reply.group(ipp.JOB_ATTRS)
+    return group.get_int('job-id') if group else None
+
+
+def recall_job_sides(queue, msg, quiet=False):
+    """The sides this job asked for on its Create-Job, for the converter.
+
+    Relayed exactly as the client wrote it; converter_header() is what decides
+    whether the word is one it will pass on.
+
+    `quiet` is for the second caller on the same job. The job path and the
+    watcher both need the answer, and one job saying the same thing twice in
+    the journal reads like two jobs.
+    """
+    job_id = job_id_of(msg)
+    if job_id is None:
+        return None
+    sides = queue.recall_sides(job_id)
+    if sides and not quiet:
+        log.info('%s: job %d asked for %s on its Create-Job, which carried no '
+                 'document; relaying that with the pages so the raster gets '
+                 'the right duplex field', queue.name, job_id, sides[:40])
+    return sides
 
 
 def warn_sides_without_media(queue, msg):
@@ -4671,14 +4795,19 @@ class Handler(socketserver.BaseRequestHandler):
             # the printer obeys, so the converter has to be told; see
             # converter_header(). The job goes upstream unchanged either way.
             #
-            # NOTE, pinned as it is: a client that uses Create-Job puts its
-            # sides on the Create-Job, which carries no document, and the
-            # Send-Document that carries the pages usually repeats nothing. So
-            # on that path the converter is not told. Remembering it would mean
-            # holding per-job state in a proxy that deliberately holds none,
-            # and inventing it is exactly what must not happen -- so the
-            # converter keeps its default, as it did before this field existed.
+            # A client that uses Create-Job puts its sides there, on the
+            # request that carries no document, and the Send-Document that
+            # carries the pages repeats nothing -- so this request alone does
+            # not say. What the Create-Job asked for was kept when it went
+            # past; see Queue.remember_sides(). Measured: ChromeOS prints this
+            # way, and before this was carried across, every duplex job from
+            # it came back with sheets equal to impressions.
+            #
+            # The job's own request still wins where it has an answer. This is
+            # a fallback for a request that is silent, not an override.
             sides = job_sides(msg)
+            if sides is None:
+                sides = recall_job_sides(queue, msg)
             # One job at a time: these printers report
             # multiple-document-jobs-supported = false, and a second job
             # arriving mid-transfer confuses them.
@@ -4797,6 +4926,12 @@ class Handler(socketserver.BaseRequestHandler):
             log.warning('unparseable reply from %s (%s); relaying verbatim, '
                         'having checked it does not name the printer',
                         queue.host, exc)
+
+        # Before answering, not after: the client cannot send the document
+        # until it has this reply, so recording it here means the pages can
+        # never arrive ahead of the request that described them.
+        if msg.code == OP_CREATE_JOB and status == 200:
+            remember_job_sides(queue, msg, raw)
 
         log.info('%-14s %-22s HTTP %s%s', queue.name, name, status,
                  f'  [{note}]' if note else '')

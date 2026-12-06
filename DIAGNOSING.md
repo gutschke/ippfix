@@ -348,7 +348,7 @@ marker as the first drawing operation of the page and another as the last; both
 appeared on paper. A renderer that gave up part way through a page would print
 the first and not the second. Nothing we can produce provokes it.
 
-### Duplex, and two ways to get it silently wrong
+### Duplex, and three ways to get it silently wrong
 
 **`sides` is ignored unless `media` is sent in the same job group.** Alone it
 comes back `0x0001` with `sides` in unsupported-attributes; with
@@ -368,6 +368,26 @@ that default was sent with `sides=two-sided-long-edge`; the printer answered
 successfully — **and printed two simplex sheets**. So on raster the document
 decides and the IPP attribute is ignored. The converter must therefore be told
 what the job asked for; see the `sides=` field on the `%%ippfix` header.
+
+**And the request that says so is not the request that carries the pages.** A
+client that opens with Create-Job states its `sides` there and the
+Send-Document that follows repeats nothing -- so a proxy reading only the
+request in front of it finds no `sides` at the one moment it has to decide, and
+rasterises one-sided. ChromeOS prints this way. Combined with the two faults
+above, the result is a queue on which duplex had worked for years, through a
+PDF the printer interpreted itself, going silently one-sided the day it started
+being sent raster instead. Nothing reports it: the printer answers `0x0000`,
+the impression count is right, and only the paper shows it.
+
+So the one piece of per-job state this proxy keeps is the `sides` a Create-Job
+asked for, held until that job's document arrives -- see
+`Queue.remember_sides()`. It is kept for `sides` alone because `sides` is the
+only attribute whose effect has to be baked into the document at conversion
+time; `media`, by contrast, is relayed and must never be invented (below).
+
+A duplex job cannot be confirmed from anything the printer reports. See
+**Counters, and which to believe**: it reported two sheets for the single
+physical sheet that proved this fixed. Look at the paper.
 
 ### Never synthesise a media value
 
@@ -664,9 +684,11 @@ Two limits worth knowing, both of which cost a repair rather than risk one:
   edges); a printer with a deeper bottom margin, as many inkjets have, yields a
   sheet that is not a real size and the job is left alone.
 - A client that opens with Create-Job states its media there, and the
-  Send-Document carrying the pages repeats nothing. This proxy keeps no
-  per-job state to remember it with, so on that path the sheet has to be one
-  that paper actually comes in before it is believed.
+  Send-Document carrying the pages repeats nothing. The media is not carried
+  across the way `sides` is -- see the duplex section above for the one thing
+  that is -- because a remembered `media` would be a remembered choice of
+  tray, and this proxy does not choose paper. So on that path the sheet has to
+  be one that paper actually comes in before it is believed.
 
 See `page-geometry=repair|raw` in **ippfix(8)** for what the proxy does about
 it, and what it refuses to do.

@@ -1,3 +1,27 @@
+ippfix (1.3.4) unstable; urgency=medium
+
+  * Carry the sides a Create-Job asked for across to the Send-Document that
+    carries its pages, so a raster job prints on both sides when it was asked
+    to. Duplex from ChromeOS had stopped working.
+  * A raster stream's own duplex field overrides the IPP sides attribute on
+    this printer, so the converter has to be told what the job wants at the
+    moment it builds the stream. It was told only when the request carrying
+    the document also named the sides -- and on the Create-Job path, which is
+    how ChromeOS prints, that request names nothing. Every such job rasterised
+    one-sided while the printer answered 0x0000 and the impression count came
+    back correct.
+  * This was a documented hole rather than a new one, written down as the
+    price of holding no per-job state. Enabling raster on every job in 1.3.0
+    turned it from a note into a daily fault, which settles the question the
+    note left open: one attribute is now remembered, bounded at eight jobs,
+    kept only between a job's two requests, and never substituted or invented.
+    A Create-Job that named no sides still results in no sides being sent.
+  * Nothing changes on the PDF path, where the printer reads the attribute
+    itself, and nothing changes for a client that states its sides on the
+    request that carries the document: that value still wins.
+
+ -- gutschke <gutschke@users.noreply.github.com>  Sat, 05 Dec 2026 16:20:32 -0800
+
 ippfix (1.3.3) unstable; urgency=medium
 
   * Prefer the paper that is loaded to the paper the job asked for, when

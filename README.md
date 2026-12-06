@@ -105,6 +105,13 @@ accepted with nothing reported unsupported, two simplex sheets produced. A
 raster job that does not carry the right field silently prints one-sided while
 every layer reports success.
 
+Which side the client asked for is often stated on a request that carries no
+document at all: a Create-Job names it, and the Send-Document with the pages in
+it repeats nothing. ChromeOS prints that way, so the proxy keeps that one
+attribute from the first request until the second arrives. It is the only thing
+about a job it remembers, and it is remembered rather than guessed: a job that
+named no side still has none put on its behalf.
+
 What is genuinely lost is geometry precision: glyph edges are quantised to the
 600 dpi grid before the printer's RIP sees them, where vector input would let it
 place them at whatever internal precision it uses. Antialiasing encodes the

@@ -3594,6 +3594,119 @@ cfg = ippfix.Config(args, [ippfix.parse_queue('q=ipp://p/ipp/print')])
 assert cfg.archive_max_age == 30 * 86400
 PY2
 
+echo 'sides across Create-Job'
+python3 - <<'PY2' && ok 'a Create-Job sides reaches the Send-Document that follows it' || bad 'sides across Create-Job'
+import logging, struct, sys
+sys.path.insert(0, '.')
+logging.disable(logging.CRITICAL)
+import ippfix
+import ippcodec as ipp
+
+SPEC = 'office=ipp://printer.example/ipp/print'
+queue = ippfix.parse_queue(SPEC + '?raster=only')
+
+def request(code, job_attrs=(), op_attrs=()):
+    m = ipp.Message(code=code)
+    op = ipp.Group(ipp.OPERATION_ATTRS)
+    for tag, name, val in op_attrs:
+        op.items.append((tag, name, val))
+    m.groups = [op]
+    if job_attrs:
+        g = ipp.Group(ipp.JOB_ATTRS)
+        for tag, name, val in job_attrs:
+            g.items.append((tag, name, val))
+        m.groups.append(g)
+    return m
+
+def answer(job_id):
+    r = ipp.Message(code=0)
+    r.groups = [ipp.Group(ipp.OPERATION_ATTRS),
+                ipp.Group(ipp.JOB_ATTRS,
+                          [(ipp.TAG_INTEGER, b'job-id', ipp.i32(job_id))])]
+    return ipp.serialize(r)
+
+# A Create-Job naming sides is remembered against the job-id the PRINTER
+# assigned, not against anything this end made up.
+create = request(ippfix.OP_CREATE_JOB,
+                 job_attrs=[(ipp.TAG_KEYWORD, b'sides',
+                             b'two-sided-long-edge'),
+                            (ipp.TAG_KEYWORD, b'media',
+                             b'na_letter_8.5x11in')])
+ippfix.remember_job_sides(queue, create, answer(555))
+assert queue.recall_sides(555) == 'two-sided-long-edge'
+assert queue.recall_sides(554) is None, 'only the job that asked for it'
+
+# The Send-Document that follows carries no job attributes at all, which is
+# what ChromeOS sends. It must still find the answer.
+send = request(ippfix.OP_SEND_DOCUMENT,
+               op_attrs=[(ipp.TAG_INTEGER, b'job-id', ipp.i32(555))])
+assert ippfix.job_sides(send) is None, 'the request itself says nothing'
+assert ippfix.recall_job_sides(queue, send) == 'two-sided-long-edge'
+
+# job-uri instead of job-id, which is equally conformant. Leading zeros are
+# how this printer writes it.
+byuri = request(ippfix.OP_SEND_DOCUMENT,
+                op_attrs=[(ipp.TAG_URI, b'job-uri',
+                           b'ipp://printer.example/ipp/print/0555')])
+assert ippfix.recall_job_sides(queue, byuri) == 'two-sided-long-edge'
+
+# A request that names its own sides is not overridden by what was kept.
+own = request(ippfix.OP_SEND_DOCUMENT,
+              job_attrs=[(ipp.TAG_KEYWORD, b'sides', b'one-sided')],
+              op_attrs=[(ipp.TAG_INTEGER, b'job-id', ipp.i32(555))])
+assert ippfix.job_sides(own) == 'one-sided'
+
+# A Create-Job that named no sides records nothing: an absent value must stay
+# absent rather than turn into a remembered default.
+bare = request(ippfix.OP_CREATE_JOB,
+               job_attrs=[(ipp.TAG_KEYWORD, b'media', b'na_letter_8.5x11in')])
+ippfix.remember_job_sides(queue, bare, answer(600))
+assert queue.recall_sides(600) is None
+
+# An unparseable answer loses nothing but the duplex field, and does not raise
+# into the job path.
+ippfix.remember_job_sides(queue, create, b'not ipp at all')
+assert queue.recall_sides(601) is None
+
+# The table is bounded, oldest out first, and a Send-Document for a job pushed
+# out behaves exactly as it did before any of this existed.
+kept = ippfix.Queue.SIDES_REMEMBERED
+first, last = 700, 700 + kept + 1          # two more jobs than there is room
+for jid in range(first, last + 1):
+    ippfix.remember_job_sides(queue, create, answer(jid))
+assert len(queue.sides_by_job) == kept, len(queue.sides_by_job)
+assert queue.recall_sides(555) is None, 'the pre-existing entry went first'
+assert queue.recall_sides(first) is None, 'oldest must be the one evicted'
+assert queue.recall_sides(first + 1) is None
+assert queue.recall_sides(first + 2) == 'two-sided-long-edge'
+assert queue.recall_sides(last) == 'two-sided-long-edge', 'newest stays'
+
+# Recall does not consume: a second document for the same job still gets it.
+assert queue.recall_sides(last) == 'two-sided-long-edge'
+
+# And the whole point: the converter is told.
+a = ippfix.build_parser().parse_args(
+    ['--advertise', '192.0.2.10', '--no-ipv6', SPEC])
+cfg = ippfix.Config(a, [queue])
+queue.learned = True
+queue.raster_format = 'image/urf'
+queue.raster_device = 'appleraster'
+queue.raster_colorspace = 19
+queue.raster_dpi = 600
+live = request(ippfix.OP_SEND_DOCUMENT,
+               op_attrs=[(ipp.TAG_INTEGER, b'job-id', ipp.i32(last))])
+head = ippfix.converter_header(
+    queue, cfg, sides=ippfix.recall_job_sides(queue, live), force_raster=True)
+assert b'sides=two-sided-long-edge' in head, head
+# A job nothing was remembered for still sends no sides at all, rather than a
+# guess: that is what makes an unknown value harmless.
+gone = request(ippfix.OP_SEND_DOCUMENT,
+               op_attrs=[(ipp.TAG_INTEGER, b'job-id', ipp.i32(first))])
+head = ippfix.converter_header(
+    queue, cfg, sides=ippfix.recall_job_sides(queue, gone), force_raster=True)
+assert b'sides=' not in head, head
+PY2
+
 echo 'documentation'
 check 'man page renders without warnings' \
       "[ -z \"\$(man --warnings -l ./ippfix.8 2>&1 >/dev/null)\" ]"
