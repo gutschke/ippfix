@@ -35,6 +35,11 @@ IPAddressDeny=any
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# Scratch files go to the private /var/tmp, which is on disk. Where /tmp is a
+# tmpfs its contents count against MemoryMax below, and a photo document needs
+# several hundred megabytes of them: measured, a three page job took 210s of
+# being throttled and a four page one never finished, against 5s and 7s here.
+Environment=TMPDIR=/var/tmp
 PrivateDevices=true
 PrivateIPC=true
 UMask=0077

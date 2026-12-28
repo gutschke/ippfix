@@ -99,6 +99,12 @@ LAST_PAGE="${LAST_PAGE:-}"
 # caller that did not ask must never find an extra line in front of its PDF,
 # and a caller that did ask always gets exactly one.
 REPORT="${REPORT:-}"
+# Whether to announce how many bytes of document follow. Opt-in for the same
+# reason. A caller on the far end of a socket cannot see an exit status, and a
+# converter killed while it was still writing looks to it exactly like one
+# that finished. Measured: a job that hit the service's time limit handed over
+# 154 MB of a 278 MB raster, with nothing to say so.
+LENGTH="${LENGTH:-}"
 
 # Exit status, for a caller splitting one document into several print jobs:
 #   0  the document, or the requested range of it, is on stdout
@@ -108,6 +114,8 @@ REPORT="${REPORT:-}"
 #      in particular the whole document was NOT written in its place
 #   4  the range converted but is still larger than the printer will accept.
 #      Nothing was written; a smaller range would help
+#   5  Ghostscript could not produce the whole document: it failed, or it said
+#      it had left a page out. Nothing was written
 # Only 0 ever writes a document. 3 and 4 both mean "ask again differently"; the
 # difference is that 4 promises a smaller range would help and 3 does not.
 
@@ -140,7 +148,8 @@ MDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA3IC9Sb290IDYgMCBSID4+CnN0YXJ0eHJlZgo2NTgK
 JSVFT0YK
 PROBE_PDF
   echo "ghostscript: $("$GS" --version 2>/dev/null || echo 'NOT FOUND')"
-  "$GS" -q -dNOPAUSE -dBATCH -dSAFER -dNoOutputFonts -sDEVICE=pdfwrite         -o "$result" "$probe" 2>/dev/null
+  "$GS" -q -dNOPAUSE -dBATCH -dSAFER -dNoOutputFonts -sDEVICE=pdfwrite \
+        -o "$result" "$probe" </dev/null >/dev/null 2>&1
   if LC_ALL=C grep -qa '/FunctionType' "$result"; then
     echo "function-based shadings: preserved"
     echo "verdict: fit. Every document is converted."
@@ -157,7 +166,9 @@ fi
 
 infile="$(mktemp -t defont-in-XXXXXX)"
 outfile="$(mktemp -t defont-out-XXXXXX)"
-trap 'rm -f "$infile" "$outfile" "${rasterfile:-}"' EXIT INT TERM QUIT HUP
+gslog="$(mktemp -t defont-gslog-XXXXXX)"
+trap 'rm -f "$infile" "$outfile" "$gslog" "${rasterfile:-}"' \
+     EXIT INT TERM QUIT HUP
 
 if [ $# -ge 1 ] && [ "$1" != "-" ]; then
   cp -- "$1" "$infile"
@@ -229,6 +240,7 @@ if [ "$(head -c 9 "$infile")" = '%%ippfix ' ]; then
       # report=yes, or a later report=2 this version has never heard of, gets
       # today's behaviour -- a bare document -- rather than a line it does not
       # know it has to strip off the front of a PDF.
+      length=1)     LENGTH=1 ;;
       report=1)     REPORT=1 ;;
       report=*)     echo "defont: ignoring report=${value};" \
                          "only report=1 asks for a page count" >&2 ;;
@@ -389,9 +401,72 @@ print(b" ".join(sorted(x.replace(b" ", b"") for x in seen)).decode("latin1"))
 # it cannot make sense of yields nothing at all, which the callers below treat
 # as unknown rather than as zero.
 pagecount() {   # $1 = file; echoes a decimal count, or nothing at all
-  "$GS" -q -dNOPAUSE -dBATCH -dSAFER -dNODISPLAY -dPDFINFO "$1" 2>/dev/null \
+  "$GS" -q -dNOPAUSE -dBATCH -dSAFER -dNODISPLAY -dPDFINFO "$1" \
+        </dev/null 2>/dev/null \
     | sed -n 's/^[[:space:]]*File has \([0-9][0-9]*\) pages*\.*$/\1/p' \
     | head -n 1
+}
+
+# Every Ghostscript run that makes something to print goes through here, for
+# two reasons.
+#
+# IT MUST NEVER INHERIT A SOCKET. As a service this script's stdin and stdout
+# are the caller's connection and its stderr is the journal, and all three are
+# AF_UNIX sockets. Ubuntu ships an enforcing AppArmor profile for gs with no
+# unix rule in it, so the kernel closes them as gs starts and logs nothing.
+# Ghostscript's next files -- the band lists it renders from -- are then opened
+# as descriptors 1 and 2, and everything any library prints is written into the
+# middle of the page. Measured: fontconfig's complaint about having no
+# writable cache cost a two page job its first page, and Ghostscript's report
+# of that went the same way. Pipes and /dev/null survive the profile, so gs
+# gets those, and tee, which is not confined, does the talking to the socket.
+#
+# ITS EXIT STATUS DOES NOT MEAN IT WORKED. Ghostscript that cannot draw a page
+# says "page will be missing in the output", writes a page header with nothing
+# behind it, carries on, and exits 0. The printer then marks nothing for that
+# page, not even a blank side, so in a duplex job every later page changes
+# sides. What it says is the only thing that knows, so what it says is kept
+# and read. The wording belongs to Ghostscript; the self-test loses a page on
+# purpose so that a version which words it differently is noticed there.
+#
+# LOST_PAGE is every message in Ghostscript 10.06's pdf_main.ps and libgs that
+# means a page is absent or was abandoned part way. The last two leave no page
+# header behind either, so the raster simply has fewer pages than the document.
+# An error inside a page that Ghostscript steps over is not among them: it
+# draws the rest of the page, which is what every other viewer does too.
+#
+# If tee fails then what was said is not known in full, which is a failure too.
+LOST_PAGE='page will be missing in the output'
+LOST_PAGE+='|[*]{4} Error: Page drawing error occurred'
+LOST_PAGE+="|[*]{4} Error: Couldn't get page info"
+LOST_PAGE+='|[*]{4} Error: page not found'
+LOST_PAGE+='|invalid Page dict, skipping'
+run_gs() {
+  local st
+  "$GS" "$@" </dev/null 2>&1 | tee -- "$gslog" >&2 \
+    && st=("${PIPESTATUS[@]}") || st=("${PIPESTATUS[@]}")
+  if [ "${st[0]}" != 0 ]; then
+    echo "defont: Ghostscript exited ${st[0]}" >&2
+    return 1
+  fi
+  if [ "${st[1]}" != 0 ]; then
+    echo "defont: could not keep what Ghostscript said" >&2
+    return 1
+  fi
+  if grep -qaE -e "$LOST_PAGE" "$gslog"; then
+    echo "defont: Ghostscript left out at least one page, or part of one" >&2
+    return 1
+  fi
+}
+
+# Nothing whole can be produced, and handing back the input would say
+# otherwise. Writing nothing leaves the decision to the caller, which knows
+# whether the printer may be given the original instead. A range keeps the
+# status it always had for "could not be produced".
+refuse() {   # $1 = why
+  echo "defont: $1; nothing written" >&2
+  if [ -n "$FIRST_PAGE$LAST_PAGE" ]; then exit 3; fi
+  exit 5
 }
 
 # The page count goes to stdout even when the document goes to a file, so it
@@ -402,9 +477,10 @@ pagecount() {   # $1 = file; echoes a decimal count, or nothing at all
 # only on a path that really does produce a document.
 reported=''
 emit() {
-  if [ -n "$REPORT" ] && [ -z "$reported" ]; then
+  if [ -n "$REPORT$LENGTH" ] && [ -z "$reported" ]; then
     reported=1
-    printf '%%%%ippfix-out pages=%s\n' "${INPUT_PAGES:-0}"
+    printf '%%%%ippfix-out%s%s\n' "${REPORT:+ pages=${INPUT_PAGES:-0}}" \
+           "${LENGTH:+ length=$(stat -c%s -- "$1")}"
   fi
   if [ $# -ge 2 ] && [ "$2" != "-" ]; then
     cp -- "$1" "$2"
@@ -578,11 +654,11 @@ rasterise() {   # fills "$rasterfile"; non-zero means nothing usable came back
             printf "%dx%d", int(a[1]/72*d + 0.5), int(a[2]/72*d + 0.5) }')" \
       && fit=(-dFIXEDMEDIA -g"$px" -dPDFFitPage)
   fi
-  "$GS" -q -dNOPAUSE -dBATCH -dSAFER -K400000 \
+  run_gs -q -dNOPAUSE -dBATCH -dSAFER -K400000 \
         "${range[@]}" "${duplex[@]}" "${fit[@]}" \
         -sDEVICE="$RASTER_DEVICE" -r"$RASTER_DPI" \
         -dcupsColorSpace="$RASTER_COLORSPACE" -dcupsBitsPerColor=8 \
-        -sOutputFile="$rasterfile" "$infile" >&2 && [ -s "$rasterfile" ]
+        -sOutputFile="$rasterfile" "$infile" && [ -s "$rasterfile" ]
 }
 
 # raster=only: the caller wants the raster and not the outlined PDF, which is
@@ -590,24 +666,22 @@ rasterise() {   # fills "$rasterfile"; non-zero means nothing usable came back
 # happens here, before the pdfwrite pass, because there is nothing for that
 # pass to contribute -- the raster comes from the input either way -- and
 # because the fail-safes that follow it would all answer with the very PDF the
-# caller is trying to replace. Rasterising that cannot be done leaves the same
-# answer as before this field existed: the input, passed through, which the
-# caller can tell apart from a raster by looking at it.
+# caller is trying to replace. For the same reason a document that cannot be
+# rasterised whole is not answered with the input: nothing is written, and the
+# caller decides.
 #
-# A range is passed to Ghostscript here as it is anywhere else, but the check
-# that the right NUMBER of pages came back cannot run on this path: nothing
-# here counts the pages in a raster stream, and counting them would mean
-# parsing one. The proxy never asks for both at once -- it asks for a range
-# only by hand, for diagnosis -- so this is a limit of the diagnostic path and
-# is written down rather than guarded.
+# Nothing here counts the pages in the raster, because that would mean parsing
+# one. A page Ghostscript could not draw is caught by what it says about it --
+# see run_gs() -- so the count matters only to a range, which the proxy never
+# asks for together with raster. It is a limit of the diagnostic path and is
+# written down rather than guarded.
 if [ -n "$RASTER_ONLY" ]; then
   if rasterise; then
     emit "$rasterfile" "$outarg"
     rm -f "$rasterfile"
     exit 0
   fi
-  rm -f "$rasterfile"
-  fallback "rasterising failed"
+  refuse "rasterising failed"
 fi
 
 # -dNoOutputFonts does the work. The remaining options exist to make sure
@@ -624,7 +698,7 @@ fi
 # -dPassThroughJPEGImages still governs images that were already JPEG: those
 # are copied rather than re-encoded either way, so a scan does not get inflated
 # into a lossless copy of itself.
-"$GS" -q -dNOPAUSE -dBATCH -dSAFER \
+run_gs -q -dNOPAUSE -dBATCH -dSAFER \
       -K400000 \
       -dNoOutputFonts \
       "${range[@]}" \
@@ -640,7 +714,8 @@ fi
       -dGrayImageFilter=/FlateEncode \
       -dPassThroughJPEGImages=true \
       -dColorConversionStrategy=/LeaveColorUnchanged \
-      -sOutputFile="$outfile" "$infile" >&2
+      -sOutputFile="$outfile" "$infile" \
+  || refuse "outlining failed"
 
 # Fail safe. A job that might not print is better than one that prints wrongly,
 # so anything unexpected falls back to the original bytes.

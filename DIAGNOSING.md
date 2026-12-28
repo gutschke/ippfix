@@ -389,6 +389,31 @@ A duplex job cannot be confirmed from anything the printer reports. See
 **Counters, and which to believe**: it reported two sheets for the single
 physical sheet that proved this fixed. Look at the paper.
 
+### A page that was never drawn
+
+A raster page header with no image data behind it is accepted, marks nothing,
+and is not counted. **It does not even use up a side**, so in a duplex job every
+later page moves to the other face of the paper. The job reports `completed
+successfully`. A blank page is a different thing: at 600dpi an empty Letter page
+is still 4186 bytes, because white is encoded too.
+
+Ghostscript writes such pages when it runs into trouble, **and exits 0**. The
+only sign is what it prints, so `defont` reads that (`run_gs`, `LOST_PAGE`).
+Two things have caused it:
+
+- **Descriptors taken away by AppArmor.** Ubuntu's enforcing `gs` profile has no
+  `unix` rule. A service whose stdio is sockets loses all three as `gs` starts,
+  with no denial logged. Ghostscript's band files are then opened as descriptors
+  1 and 2, and any library that prints a warning writes it into the page.
+  Fontconfig did, because the sandbox leaves it nowhere to cache. It took both
+  halves: sockets with a writable cache are fine, and so is the warning on a
+  pipe. Ghostscript's own error went into the same file, which is why the
+  journal was silent. Pipes, regular files and `/dev/null` are left alone.
+- **Running out of memory or scratch space**, which looks the same from outside.
+
+To reproduce the first, `defont` has to be run with sockets for stdio and
+`HOME=/nonexistent`. Run from a shell it always works.
+
 ### Never synthesise a media value
 
 `media-supported` advertises `custom_min_3x5in` and `custom_max_8.5x14in`, and

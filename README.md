@@ -445,6 +445,14 @@ What it does not fix, because it is not this proxy's to fix, is the printer's
 own unprintable margin: content within about 4mm of the paper edge does not
 mark, exactly as it does not for a document sent at its native size.
 
+A document that cannot be rasterised whole is refused on such a queue. None of
+it is sent, the client is told, and an alert goes out if alerts are configured.
+Falling back to the PDF, which is what every other queue does, would hand the
+document to the interpreter this setting exists to avoid. In practice that means
+a document that needs a password, one with a page missing from the file, or one
+whose raster is over 256 MB: about three pages of full-page, high-resolution
+photographs at the very worst, and hundreds of pages of text.
+
 What is still unmeasured is whether this device streams raster or spools it,
 which decides how a very long job behaves.
 

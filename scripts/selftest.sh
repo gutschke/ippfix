@@ -2553,7 +2553,7 @@ assert subject == 'ippfix: job lost silently on office', subject
 assert 'marked no impressions at all' in body
 assert 'final state:  completed' in body
 assert 'job-completed-successfully' in body     # what the printer said, in order
-assert 'sha256:' in body                        # the document, structurally
+assert 'sha256 (first 32 of 64):' in body       # the document, structurally
 assert 'printer-make-and-model' in body         # the printer, asked just then
 assert queue.pages.enabled, 'one job that marked nothing is not a broken counter'
 PY2
@@ -3705,6 +3705,223 @@ gone = request(ippfix.OP_SEND_DOCUMENT,
 head = ippfix.converter_header(
     queue, cfg, sides=ippfix.recall_job_sides(queue, gone), force_raster=True)
 assert b'sides=' not in head, head
+PY2
+
+echo 'a page Ghostscript loses'
+if command -v gs >/dev/null 2>&1; then
+  # As a service every descriptor defont has is a socket, and an AppArmor
+  # profile closes sockets as gs starts; its scratch files then take their
+  # place and anything a library prints lands in the page. An ordinary
+  # `defont < in > out` cannot show that, so this one uses sockets. The first
+  # stand-in for gs only looks at what it was handed, which makes the check
+  # good on a machine that has no such profile.
+  cat > "$work/fdgs" <<'STUB'
+#!/usr/bin/env python3
+import os, stat, sys
+if any(stat.S_ISSOCK(os.fstat(n).st_mode) for n in (0, 1, 2)):
+    open(os.path.abspath(sys.argv[0]) + '.bad', 'a').write(repr(sys.argv))
+open(os.path.abspath(sys.argv[0]) + '.ran', 'a').write('x')
+os.execvp('gs', ['gs'] + sys.argv[1:])
+STUB
+  # The second starves gs of memory, which is the dependable way to make it
+  # lose a page and still exit 0.
+  cat > "$work/starvedgs" <<'STUB'
+#!/bin/bash
+args=()
+for a in "$@"; do
+  case "$a" in -K*) a="-K$STARVE" ;; esac
+  args+=("$a")
+done
+exec gs "${args[@]}"
+STUB
+  chmod +x "$work/fdgs" "$work/starvedgs"
+  python3 - "$work" <<'PY2' && ok 'gs is never handed a socket, and says so when it loses a page' || bad 'a page Ghostscript loses'
+import os, socket, subprocess, sys, threading
+work = sys.argv[1]
+pdf = open(os.path.join(work, 'in.pdf'), 'rb').read()
+RASTER = (b'%%ippfix device=appleraster colorspace=19 dpi=300 raster=only '
+          b'sheet=612x792\n')
+quiet = dict(os.environ, HOME='/nonexistent')
+quiet.pop('XDG_CACHE_HOME', None)
+
+
+def by_socket(data, env):
+    """defont as the service runs it. Returns (status, stdout, stderr)."""
+    near, far = socket.socketpair()
+    enear, efar = socket.socketpair()
+    proc = subprocess.Popen(['./defont'], stdin=far, stdout=far, stderr=efar,
+                            env=env)
+    far.close()
+    efar.close()
+    got = {near: b'', enear: b''}
+
+    def drain(sock):
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return
+            got[sock] += chunk
+    threads = [threading.Thread(target=drain, args=(s,)) for s in got]
+    for t in threads:
+        t.start()
+    near.sendall(data)
+    near.shutdown(socket.SHUT_WR)
+    for t in threads:
+        t.join()
+    return proc.wait(), got[near], got[enear]
+
+
+stub = os.path.join(work, 'fdgs')
+for header in (RASTER, b'', b'%%ippfix report=1\n'):
+    rc, out, err = by_socket(header + pdf, dict(quiet, GS=stub))
+    assert rc == 0 and out, (header, rc, err[-300:])
+assert os.path.exists(stub + '.ran'), 'the stand-in never ran'
+assert not os.path.exists(stub + '.bad'), open(stub + '.bad').read()
+
+# With the real gs, sockets and pipes give the same raster, and what gs says
+# arrives instead of vanishing into a scratch file.
+rc, out, err = by_socket(RASTER + pdf, quiet)
+piped = subprocess.run(['./defont'], input=RASTER + pdf, capture_output=True,
+                       env=quiet)
+assert rc == piped.returncode == 0
+assert out == piped.stdout, (len(out), len(piped.stdout))
+assert b'Processing page' in err, err[-300:]
+
+# Lose a page for real. How much memory that takes is gs's business, so walk
+# through a range: every result has to be the whole raster or no raster, and
+# somewhere in it gs must have exited 0 and been caught by what it said. If
+# this last part fails on a new Ghostscript, its wording has changed and
+# run_gs() has to learn the new one.
+caught = 0
+for vm in range(8000, 20000, 500):
+    got = subprocess.run(['./defont'], input=RASTER + pdf, capture_output=True,
+                         env=dict(quiet, STARVE=str(vm),
+                                  GS=os.path.join(work, 'starvedgs')))
+    if got.returncode == 0:
+        assert got.stdout == piped.stdout, f'-K{vm}: a raster with a hole'
+    else:
+        assert got.returncode == 5 and not got.stdout, (vm, got.returncode)
+        caught += b'left out at least one page' in got.stderr
+assert caught, 'no page was ever reported lost'
+
+# A page whose object is missing leaves no page header behind, only a message.
+def two_pages(second):
+    objs = [b'<</Type/Catalog/Pages 2 0 R>>',
+            b'<</Type/Pages/Count 2/Kids[3 0 R %d 0 R]>>' % second]
+    objs += [b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>'] * 2
+    out, at = b'%PDF-1.4\n', []
+    for n, body in enumerate(objs, 1):
+        at.append(len(out))
+        out += b'%d 0 obj%s endobj\n' % (n, body)
+    where = len(out)
+    out += b'xref\n0 5\n0000000000 65535 f \n'
+    out += b''.join(b'%010d 00000 n \n' % n for n in at)
+    return out + (b'trailer<</Size 5/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF'
+                  % where)
+
+
+for second, status in ((4, 0), (9, 5)):
+    got = subprocess.run(['./defont'], input=RASTER + two_pages(second),
+                         capture_output=True, env=quiet)
+    assert got.returncode == status, (second, got.returncode, got.stderr)
+
+# The length is announced only when asked for, and is the length.
+got = subprocess.run(['./defont'], env=quiet, capture_output=True,
+                     input=RASTER.replace(b'\n', b' length=1\n') + pdf)
+line, _, body = got.stdout.partition(b'\n')
+assert body == piped.stdout
+assert line == b'%%ippfix-out length=' + str(len(body)).encode(), line
+
+# Outlining obeys the same rule: a gs that fails produces nothing at all.
+got = subprocess.run(['./defont'], input=pdf, capture_output=True,
+                     env=dict(quiet, GS='/bin/false'))
+assert got.returncode == 5 and not got.stdout, got
+PY2
+else
+  skip 'a page Ghostscript loses (ghostscript not installed)'
+fi
+
+cat > "$work/nothing" <<'STUB'
+#!/bin/bash
+cat > /dev/null
+exit 5
+STUB
+# Killed while writing: what arrives is good as far as it goes.
+cat > "$work/cutoff" <<'STUB'
+#!/bin/bash
+cat > /dev/null
+printf '%%%%ippfix-out length=5000\nUNIRAST\0and then nothing'
+STUB
+chmod +x "$work/nothing" "$work/cutoff"
+python3 - "$work" <<'PY2' && ok 'raster=only refuses what it cannot rasterise, and closes the job' || bad 'raster=only refusal'
+import logging, os, sys
+work = sys.argv[1]
+sys.path.insert(0, '.')
+sys.path.insert(0, 'scripts')
+logging.disable(logging.CRITICAL)
+import ippcodec as ipp
+import ippfix
+from fakeprinter import FakePrinter, proxy_for, relay, job_request
+
+DOCUMENT = b'%PDF-1.4\n' + b'body line\n' * 20
+URI = 'ipp://192.0.2.10/ipp/office'
+PDF = (ipp.TAG_MIMETYPE, ['application/pdf'])
+
+
+class Mailbox:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, subject, body, attachments=()):
+        self.sent.append((subject, body, attachments))
+
+
+def run(converter, always, split):
+    with FakePrinter() as printer:
+        cfg, queue = proxy_for(printer, extra=['--converter',
+                                               os.path.join(work, converter)])
+        cfg.convert = True
+        cfg.alerter = Mailbox()
+        queue.always_raster = always
+        ident = None
+        if split:
+            made = relay(cfg, job_request(ippfix.OP_CREATE_JOB, 1, URI))
+            ident = made.ipp.group(ipp.JOB_ATTRS).get_int('job-id')
+            msg = job_request(ippfix.OP_SEND_DOCUMENT, 2, URI, job_id=ident,
+                              document_format=PDF)
+        else:
+            msg = job_request(ippfix.OP_PRINT_JOB, 2, URI,
+                              document_format=PDF)
+        msg.data = DOCUMENT
+        answer = relay(cfg, msg)
+        sent = [ipp.parse(raw) for op, raw in printer.requests]
+        assert queue.lock.acquire(blocking=False), 'the queue is still locked'
+        return answer, sent, ident, cfg.alerter.sent
+
+
+# Three ways to have no raster: nothing came back, a PDF did, or part of one.
+for converter in ('nothing', 'stubpdf', 'cutoff'):
+    for split in (False, True):
+        answer, sent, ident, mail = run(converter, True, split)
+        assert answer.status == '200 OK', answer.status
+        assert answer.ipp.code == 0x0411, hex(answer.ipp.code)
+        assert not any(m.data for m in sent), 'a document reached the printer'
+        cancels = [m.operation().get_int('job-id') for m in sent
+                   if m.code == 0x0008]
+        assert cancels == ([ident] if split else []), cancels
+        assert len(mail) == 1 and not mail[0][2], mail
+
+# Any other queue still relays the original, as it always did.
+for converter in ('nothing', 'cutoff'):
+    answer, sent, _ident, _mail = run(converter, False, False)
+    assert answer.ipp.code == 0x0000, hex(answer.ipp.code)
+    assert sent[-1].data == DOCUMENT
+
+# The announcement never reaches the document, whichever type carries it.
+for kind in (bytes, bytearray):
+    assert ippfix.split_length(kind(b'%%ippfix-out length=3\nabc')) \
+        == (3, b'abc')
+    assert ippfix.split_length(kind(b'UNIRAST')) == (None, b'UNIRAST')
 PY2
 
 echo 'documentation'

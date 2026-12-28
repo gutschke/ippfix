@@ -2459,9 +2459,23 @@ def describe_document(data, fmt):
 
     Deliberately no text and no images: this goes in an email, and the point is
     to make a fault reproducible, not to copy what somebody printed.
+
+    `fmt` is what the client called it, which is not necessarily what these
+    bytes are: a job the converter rasterised is handed over as raster while
+    the client's own request still says application/pdf. The bytes decide, and
+    `fmt` is the fallback for bytes nothing recognises -- a report that called
+    a raster stream a PDF sent the next person looking for a PDF fault that
+    was never there.
     """
-    out = [f'format: {fmt}', f'size: {len(data):,} bytes',
-           f'sha256: {hashlib.sha256(data).hexdigest()[:32]}']
+    actual = sniff_format(data) or fmt
+    out = [f'format: {actual}'
+           + ('' if actual == fmt or not fmt else f' (client said {fmt})'),
+           f'size: {len(data):,} bytes',
+           # The first half of the digest, said to be the first half. It was
+           # labelled sha256 while being 32 characters long, which is the
+           # length of an MD5 and reads as one.
+           f'sha256 (first 32 of 64): '
+           f'{hashlib.sha256(data).hexdigest()[:32]}']
     if not data.startswith(b'%PDF-'):
         return out
     out.append(f'pdf version: {data[:8].decode("latin1", "replace")}')
@@ -3328,7 +3342,7 @@ def resend_as_raster(cfg, queue, fmt, data, sides, media=None):
     group.replace('document-format', ipp.TAG_MIMETYPE, [produced.encode()])
     group.replace('job-name', ipp.TAG_NAME, [b'resent as raster'])
     request.data = payload
-    serialised = ipp.serialize(request)
+    serialised = ipp.serialize_parts(request)
     if not queue.lock.acquire(timeout=cfg.timeout):
         log.warning('%s: could not resend as raster; the queue stayed busy',
                     queue.name)
@@ -3644,6 +3658,74 @@ def ipp_error(wfile, msg, code, text):
     respond(wfile, '200 OK', 'application/ipp', ipp.serialize(reply))
 
 
+def cancel_open_job(queue, msg):
+    """Close the job a Create-Job opened, when its document will not follow.
+
+    The printer is holding a job that is waiting for pages. It drives one job
+    at a time, so until that one is closed or times out it is in the way of
+    the next. Only a Send-Document has such a job; a Print-Job that is not
+    relayed never created one.
+
+    Nothing is retried. The worst a failure here costs is the wait for the
+    printer's own time-out, and the client is told about its document either
+    way.
+    """
+    job_id = job_id_of(msg) if msg.code == OP_SEND_DOCUMENT else None
+    if job_id is None:
+        return
+    request = ipp.new_request(0x0008, 1, queue.upstream_uri())
+    group = request.operation()
+    group.replace('job-id', ipp.TAG_INTEGER, [ipp.i32(job_id)])
+    asked = msg.operation()
+    who = asked.get('requesting-user-name') if asked is not None else None
+    if who:
+        group.replace('requesting-user-name', ipp.TAG_NAME, who[:1])
+    if not queue.lock.acquire(timeout=20):
+        log.warning('%s: job %d is still open; the queue stayed busy',
+                    queue.name, job_id)
+        return
+    try:
+        status, raw = upstream_ipp(queue, ipp.serialize(request), 20)
+        code = ipp.parse(raw).code if status == 200 else None
+    except Exception as exc:
+        log.warning('%s: could not cancel job %d (%s)', queue.name, job_id, exc)
+        return
+    finally:
+        queue.lock.release()
+    if code is not None and code < 0x0100:
+        log.info('%s: cancelled job %d, which will get no document',
+                 queue.name, job_id)
+    else:
+        log.warning('%s: the printer would not cancel job %d (%s)', queue.name,
+                    job_id, f'HTTP {status}' if code is None
+                    else f'IPP 0x{code:04x}')
+
+
+def refuse_job(cfg, wfile, queue, msg, why):
+    """Tell a client its document will not be printed, and leave nothing open.
+
+    0x0411 is client-error-document-format-error: the document was understood
+    to be of a supported format and could not be processed. It is an IPP answer
+    to an IPP request, so a print system reports a failed job rather than a
+    broken transport it might keep retrying.
+    """
+    log.warning('%s: refusing job (%s)', queue.name, why)
+    cancel_open_job(queue, msg)
+    try:
+        ipp_error(wfile, msg, 0x0411,
+                  b'the document could not be converted for this printer')
+    finally:
+        # Whether a client shows a refusal is up to the client.
+        if cfg.alerter:
+            cfg.alerter.send(
+                f'ippfix: job refused on {queue.name}',
+                f'A document sent to {queue.name} was not printed.\n\n'
+                f'reason: {why}\n\n'
+                f'It could not be converted whole, so none of it was sent to '
+                f'the printer. What the converter said about it is in the '
+                f'journal: journalctl -t defont\n')
+
+
 def unreachable(wfile, queue, msg, opname, exc):
     """Answer a client when the printer cannot be reached."""
     log.warning('%s: %s failed, printer unreachable (%s)',
@@ -3704,6 +3786,8 @@ def converter_header(queue, cfg, sides=None, force_raster=False, media=None):
             sheet = raster_sheet(queue, media)
             if sheet:
                 fields.append(f'sheet={sheet[0]:g}x{sheet[1]:g}')
+    # Asked for every time: see split_length().
+    fields.append('length=1')
     # What the printer declares it accepts is not used here; it was measured not
     # to be what the printer enforces (see Queue.learn), so a job is offered
     # whole and rasterised only if the printer actually refuses it -- so no
@@ -3743,23 +3827,24 @@ def convert_over_socket(path, data, timeout):
         sock.connect(path)
         sock.sendall(data)
         sock.shutdown(socket.SHUT_WR)
-        chunks = []
-        total = 0
+        # Grown in place. Joining a list of chunks holds the whole result
+        # twice, and at the sizes a raster reaches that is what gets this
+        # daemon killed, along with every other job it was relaying.
+        out = bytearray()
         while True:
             chunk = sock.recv(65536)
             if not chunk:
                 break
-            total += len(chunk)
-            if total > MAX_CONVERTED:
+            out += chunk
+            if len(out) > MAX_CONVERTED:
                 raise OSError('converted document too large')
-            chunks.append(chunk)
-        return b''.join(chunks)
+        return out
     finally:
         sock.close()
 
 
 class ConversionFailed(Exception):
-    """Raised instead of relaying, when the caller asked to fail closed."""
+    """Raised instead of relaying, where the original must not be sent."""
 
 
 def _media_group(msg):
@@ -3969,7 +4054,7 @@ def upright_pages(data):
         return data, None
 
 
-def _failed(cfg, data, why):
+def _failed(cfg, data, why, only_raster=False):
     """Decide what a conversion failure means.
 
     Relaying the original is the safe choice for printing -- a job that might
@@ -3977,10 +4062,37 @@ def _failed(cfg, data, why):
     choice for the property this proxy exists to guarantee, since whoever sent
     the document also decides whether conversion fails. --fail-closed inverts
     that trade for sites that would rather lose the job than the guarantee.
+
+    `only_raster` is a queue configured with raster=only, and there relaying is
+    never the safe choice. The original is a PDF with its fonts still in it,
+    and the queue exists because this printer cannot be trusted with one: it
+    accepts the job, reports success, and may mark nothing. A refusal is seen
+    by whoever is printing, while they can still do something about it.
     """
-    if cfg.fail_closed:
+    if cfg.fail_closed or only_raster:
         raise ConversionFailed(why)
     return data, f'relayed ({why})'
+
+
+def split_length(out):
+    """Take the converter's own count off the front of what it sent.
+
+    Returns (declared, document); declared is None when it gave none, which is
+    what a converter too old to know the field does. Over a socket the end of
+    the stream is all there is to see, and it looks the same whether the
+    converter finished or was killed half way through writing.
+    """
+    if not out.startswith(b'%%ippfix-out '):
+        return None, out
+    end = out.find(b'\n', 0, 200)
+    if end < 0:
+        return -1, out                      # cut off inside the line itself
+    found = re.search(rb' length=(\d+)', out[:end])
+    if isinstance(out, bytearray):
+        del out[:end + 1]                   # in place, not another copy
+    else:
+        out = out[end + 1:]
+    return (int(found.group(1)) if found else None), out
 
 
 def convert(cfg, data, fmt, queue=None, sides=None, force_raster=False,
@@ -4000,6 +4112,15 @@ def convert(cfg, data, fmt, queue=None, sides=None, force_raster=False,
     payload = normalise_pdf(data)
     if payload is None:
         return data, f'relayed ({fmt or "not PDF"})'
+
+    # What a failure hands back is the document as it arrived, not as it looks
+    # after being turned upright for a raster that was never made.
+    arrived = data
+    only_raster = bool(force_raster and queue is not None
+                       and queue.always_raster)
+
+    def fail(why):
+        return _failed(cfg, arrived, why, only_raster)
 
     # Only on the raster path, and before anything else looks at the bytes.
     # A landscape page is perfectly good PDF and the printer's PDF interpreter
@@ -4028,7 +4149,7 @@ def convert(cfg, data, fmt, queue=None, sides=None, force_raster=False,
     # and logged, because it is useful for diagnosis, and a site that has
     # measured its own workload can act on it via --convert-threshold.
     cost = estimate_font_cost(payload)
-    if cfg.convert_threshold:
+    if cfg.convert_threshold and not only_raster:
         if cost is not None and cost <= cfg.convert_threshold:
             return data, f'relayed (font cost {cost}, under threshold)'
 
@@ -4058,22 +4179,35 @@ def convert(cfg, data, fmt, queue=None, sides=None, force_raster=False,
                 proc.communicate()
                 raise
             if len(out) > MAX_CONVERTED:
-                log.error('converted document too large; relaying original')
-                return data, 'relayed (too large)'
+                log.error('converted document too large')
+                return fail('too large')
             if proc.returncode != 0:
                 log.error('converter exited %s: %s', proc.returncode,
-                          err[:300].decode('utf-8', 'replace').strip())
-                return data, 'relayed (converter error)'
+                          err[-300:].decode('utf-8', 'replace').strip())
+                return fail('converter error')
     except (OSError, socket.timeout, subprocess.TimeoutExpired) as exc:
         log.error('converter failed: %s', exc)
-        return _failed(cfg, data, 'converter failed')
+        return fail('converter failed')
 
+    declared, out = split_length(out)
+    if declared is not None and declared != len(out):
+        log.error('the converter was cut off: %d bytes of %d arrived',
+                  len(out), declared)
+        return fail('the converter was cut off')
     if not out:
         log.error('converter produced nothing')
-        return _failed(cfg, data, 'converter error')
+        return fail('converter error')
     if b'/FontFile' in out:
         log.warning('font programs survived conversion')
-        return _failed(cfg, data, 'fonts survived')
+        return fail('fonts survived')
+    # The converter was asked for raster and answered with a PDF, which is not
+    # what was asked for whatever the reason. A caller that has a PDF refused
+    # already looks for this itself; a queue that must never send one cannot
+    # leave it to chance.
+    if only_raster and sniff_format(out) == 'application/pdf':
+        log.error('%s: asked for raster and the converter returned a PDF',
+                  queue.name)
+        return fail('no raster came back')
     what = 'rasterised' if force_raster else 'outlined'
     note = (f'{what} {len(data)} -> {len(out)} bytes in '
             f'{time.time() - started:.1f}s (font cost {cost})')
@@ -4140,7 +4274,7 @@ def rasterise_after_refusal(cfg, queue, msg, original, fmt, sides, refusal):
                 'and sending it as %s. The refused attempt created no job, '
                 'which is what that status means, so nothing prints twice',
                 queue.name, why, produced)
-    return ipp.serialize(msg), f'{note}; refused {why}, sent as {produced}'
+    return ipp.serialize_parts(msg), f'{note}; refused {why}, sent as {produced}'
 
 
 def job_sides(msg):
@@ -4309,11 +4443,13 @@ def connect_upstream(queue, port, tls, timeout):
 
 
 def upstream_ipp(queue, payload, timeout):
+    """Send one request. `payload` is bytes, or the parts of it in order."""
+    parts = payload if isinstance(payload, tuple) else (payload,)
     conn, header = connect_upstream(queue, queue.port, queue.tls, timeout)
     try:
-        conn.request('POST', queue.path, body=payload,
+        conn.request('POST', queue.path, body=parts,
                      headers={'Content-Type': 'application/ipp',
-                              'Content-Length': str(len(payload)),
+                              'Content-Length': str(sum(map(len, parts))),
                               'Host': header})
         resp = conn.getresponse()
         return resp.status, resp.read()
@@ -4848,15 +4984,13 @@ class Handler(socketserver.BaseRequestHandler):
                         note += f'; sent as {produced}'
 
             except ConversionFailed as exc:
-                log.warning('%s: refusing job (%s)', queue.name, exc)
-                respond(wfile, '400 Bad Request', 'text/plain',
-                        b'document could not be converted\n')
+                refuse_job(cfg, wfile, queue, msg, exc)
                 return
             archived = archive_document(
                 cfg, queue, group.get_str('job-name') if group else None,
                 fmt, original, note)
             rewrite_request(queue, msg)
-            payload = ipp.serialize(msg)
+            payload = ipp.serialize_parts(msg)
             # Two attempts at most, and the second only after an answer that
             # says the printer created no job. The bound is the loop itself:
             # there is no path round it a third time.

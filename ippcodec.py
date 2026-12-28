@@ -192,6 +192,15 @@ def parse(buf):
 
 
 def serialize(msg):
+    return b''.join(serialize_parts(msg))
+
+
+def serialize_parts(msg):
+    """The message as (attributes, document), without copying the document.
+
+    A raster can be a quarter of a gigabyte, and every whole copy of it counts
+    against the memory this daemon is allowed.
+    """
     out = bytearray()
     out += bytes([msg.version[0], msg.version[1]])
     out += struct.pack('>HI', msg.code, msg.request_id)
@@ -202,8 +211,7 @@ def serialize(msg):
             out += struct.pack('>H', len(name)) + name
             out += struct.pack('>H', len(value)) + value
     out.append(END_OF_ATTRS)
-    out += msg.data
-    return bytes(out)
+    return bytes(out), msg.data
 
 
 def new_request(op, request_id, printer_uri, version=(2, 0)):

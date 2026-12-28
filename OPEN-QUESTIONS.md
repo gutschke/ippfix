@@ -69,6 +69,19 @@ document really can exceed it, and such a job prints when sent to the printer
 directly and fails through the proxy, which is the wrong way round. Raising it
 costs memory in a 512 MB cgroup. Not resolved.
 
+**A raster over 256 MB is refused on a `raster=only` queue.** That is
+`MAX_CONVERTED`, and it is there because the proxy holds the whole raster in
+memory. Text never gets near it; four pages of dense full-page photographs can.
+Rendering at a lower resolution is not a way out, because this device advertises
+`RS600` and nothing else. Raising the limit means raising `MemoryMax` on the
+proxy with it, or passing the raster on as it arrives, which needs the length
+to be known before the first byte is sent. Two very large jobs converting at
+the same moment can still exceed the memory limit between them.
+
+**Damage Ghostscript repairs is not reported.** A cut-short file or a bad
+operator inside a page is drawn as far as it goes, and under `-q` nothing is
+said about it. Refusing those would refuse documents every viewer opens.
+
 **Whether this printer streams raster or spools it** is likewise unmeasured. The
 format permits streaming and Ghostscript emits it in streamable form — it writes
 zero into the page-count field and the printer accepts that, so the device
